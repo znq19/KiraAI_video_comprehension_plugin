@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -41,12 +42,12 @@ from core.utils.path_utils import get_data_path
 from process_utils import stop_process
 from video_processor import (process_video, compress_video, clip_video, download_video,
                              extract_audio, detect_speech_ranges, merge_ranges, slice_audio,
-                             get_video_info_async)
+                             encode_audio_mp3, get_video_info_async)
 from asr import (transcribe as asr_transcribe, build_timeline_doc, ASRError,
                   normalize_segments_by_duration)
 from video_host import upload_to_any, UploadError, DEFAULT_HOSTS as DEFAULT_UPLOAD_HOSTS
 from llm_proxy import (ModelProfile, select_model, build_meta, analyze_frames,
-                       analyze_native, NATIVE_MAX_MB, _as_dict)
+                       analyze_native, analyze_audio_native, NATIVE_MAX_MB, _as_dict)
 from bili_dl import (search_bili, get_bili_info, get_ai_summary, download_bili_video,
                      extract_bvid, get_bilibili_subtitle, get_bili_direct_url)
 
@@ -386,6 +387,7 @@ class VideoComprehensionPlugin(BasePlugin):
         self.audio_api_key = str(au.get("audio_stt_api_key", "") or "").strip()
         self.audio_model = str(au.get("audio_stt_model", "") or "").strip()
         self.audio_wait_sec = float(au.get("audio_wait_sec", 60) or 60)
+        self.audio_input_max_mb = max(1, int(au.get("audio_input_max_mb") or 10))
         self.audio_max_sec = float(au.get("audio_max_sec", 0) or 0)
         self.audio_language = str(au.get("audio_language", "") or "").strip()
         self.audio_timeout = float(au.get("audio_timeout_sec", 300) or 300)
@@ -2196,7 +2198,7 @@ class VideoComprehensionPlugin(BasePlugin):
         """是否还有模型组需要 ASR 转写（即：不是所有启用的组都自带音视频理解）"""
         if not self._profiles:
             return True
-        return any(not p.native_audio for p in self._profiles)
+        return any(not (p.native_audio or p.audio_input) for p in self._profiles)
 
     async def _cache_then_transcribe(self, sid: str, url: str, name: str = ""):
         """缓存视频后立刻并行启动转写（这样 bot 真要分析时通常已算好）
@@ -2430,12 +2432,27 @@ class VideoComprehensionPlugin(BasePlugin):
         if not video_path or not os.path.isfile(video_path):
             return None
         key = self._transcript_key(video_path)
-        if key in self._asr_tasks and not self._asr_tasks[key].done():
-            return self._asr_tasks[key]
         if self._load_video_transcript(video_path, key):
             return None
-        task = asyncio.create_task(self._build_transcript(video_path, bvid=bvid, cid=cid,
-                                                          skip_asr=skip_asr))
+        pending = self._asr_tasks.get(key)
+        if pending and not pending.done():
+            if skip_asr or not getattr(pending, "_vc_subtitle_only", False):
+                return pending
+        else:
+            pending = None
+
+        async def build():
+            if pending is not None:
+                # 回退发生时，字幕查询可能仍在运行。先复用它的结果。
+                data = await pending
+                if data:
+                    return data
+                return await self._build_transcript(video_path)
+            return await self._build_transcript(video_path, bvid=bvid, cid=cid,
+                                                skip_asr=skip_asr)
+
+        task = asyncio.create_task(build())
+        task._vc_subtitle_only = skip_asr
         self._asr_tasks[key] = task
 
         def _cleanup(_t, k=key):
@@ -2457,10 +2474,7 @@ class VideoComprehensionPlugin(BasePlugin):
         cached = self._load_video_transcript(video_path, key)
         if cached:
             return cached
-        task = self._asr_tasks.get(key)
-        if task is None or task.done():
-            self._start_transcript_task(video_path, bvid=bvid, cid=cid, skip_asr=skip_asr)
-            task = self._asr_tasks.get(key)
+        task = self._start_transcript_task(video_path, bvid=bvid, cid=cid, skip_asr=skip_asr)
         if task is None:
             return {}
         try:
@@ -3698,11 +3712,12 @@ class VideoComprehensionPlugin(BasePlugin):
         real_segs = [(s, e) for s, e in (result.get("segments") or [])]
         # 取转写/字幕（最多等 audio_wait_sec 秒；超时就不带，绝不卡住分析）
         # B 站视频优先用官方字幕，其他视频走音频识别
-        tr = await self._get_transcript(raw_path, self.audio_wait_sec,
+        local_source = result.get("raw_path") or raw_path
+        tr = await self._get_transcript(local_source, self.audio_wait_sec,
                                        bvid=bvid if stype == "bilibili" else "",
                                        cid=int((info or {}).get("cid") or 0)
                                        if stype == "bilibili" else 0,
-                                       skip_asr=profile.native_audio)
+                                       skip_asr=profile.native_audio or profile.audio_input)
         tdoc = tr.get("doc", "") or ""
         # M5：指定时间段分析时，只带该段字幕（原先会把整片字幕塞进提示词，
         #     既费 token 又容易让模型答非所问）
@@ -3711,6 +3726,7 @@ class VideoComprehensionPlugin(BasePlugin):
             tdoc = self._clip_transcript(tr, real_segs)
         analysis, label, downgrade_note, host_url = await self._analyze_result(
             profile, result, real_segs, question, work, transcript_doc=tdoc,
+            audio_source=local_source,
             bili_bvid=bvid if stype == "bilibili" else "",
             bili_cid=int((info or {}).get("cid") or 0) if stype == "bilibili" else 0)
         sess.analysis = analysis; sess.analysis_model = label; sess.analysis_mode = profile.mode
@@ -3828,9 +3844,35 @@ class VideoComprehensionPlugin(BasePlugin):
         return ("🔍 分析范围: " + str(len(segs)) + " 段 " +
                 " ".join(f"[{_ts(s)}-{_ts(e)}]" for s, e in segs) + "\n")
 
+    async def _analyze_audio_track(self, profile, source, segs, question, work, duration):
+        """逐段提交音轨，保留每段在原视频中的时间范围。"""
+        max_bytes = self.audio_input_max_mb * 1024 * 1024
+        notes = []
+        with tempfile.TemporaryDirectory(prefix="audio_input_", dir=work) as tmp:
+            wav = os.path.join(tmp, "audio.wav")
+            await extract_audio(source, wav, sample_rate=24000)
+            mp3 = os.path.join(tmp, "audio.mp3")
+            segment_wav = os.path.join(tmp, "segment.wav")
+            for start, end in segs or [(0, duration)]:
+                path = wav
+                if segs:
+                    path = await slice_audio(wav, segment_wav, start, end)
+                cutoff = await encode_audio_mp3(path, mp3, max_bytes)
+                if cutoff is not None:
+                    end = start + cutoff
+                    logger.info("[VC] 音频超过 %dMB，截断至原视频 %.3fs",
+                                self.audio_input_max_mb, end)
+                coverage = f"{start:.3f}s–{end:.3f}s"
+                prompt = (f"这段音频对应视频 {coverage}。只描述实际听到的声音，"
+                          "优先记录与用户问题有关的对白、音乐和其他声音。"
+                          "听不清的内容请说明，不要补写。")
+                notes.append(f"[{coverage}] " + await analyze_audio_native(
+                    profile, mp3, question, prompt))
+        return "【模型音频分析】\n" + "\n".join(notes)
+
     async def _analyze_result(self, profile, result, segs, question, work,
                               transcript_doc: str = "", bili_bvid: str = "",
-                              bili_cid: int = 0):
+                              bili_cid: int = 0, audio_source: str = ""):
         """按 模式 + 段数 选择分析路径，返回 (analysis, label, note, host_url)。
 
         - native + 单段 → 秒切该段片段（含音频）传给模型
@@ -3841,12 +3883,25 @@ class VideoComprehensionPlugin(BasePlugin):
         meta = build_meta(result["duration"], result["total_frames"],
                           result["grid_count"], result["scene_count"],
                           result.get("timestamps", []))
-        # 转写拼在提示词之后、问题之前：模型既看到画面，也知道"说了什么、什么时候说的"
-        ask_prompt = self.default_prompt
-        if transcript_doc:
-            ask_prompt = f"{self.default_prompt}\n\n{transcript_doc}"
         multi = len(segs) > 1
         src_for_native = result.get("compressed_path") or ""
+        audio_note = ""
+        audio_doc = ""
+        if profile.audio_input:
+            source = audio_source or src_for_native
+            try:
+                audio_doc = await self._analyze_audio_track(
+                    profile, source, segs, question, work, result["duration"])
+            except Exception as e:
+                logger.warning("[VC] 音频提交失败，回退转写: %s", e)
+                tr = await self._get_transcript(source, self.audio_wait_sec,
+                                                bvid=bili_bvid, cid=bili_cid)
+                fallback_doc = self._clip_transcript(tr, segs) if segs else tr.get("doc", "")
+                transcript_doc = fallback_doc or transcript_doc
+                if not transcript_doc:
+                    audio_note = "\n（音频提交失败，分析时没有可用字幕或转写。）"
+        ask_prompt = "\n\n".join(
+            part for part in (self.default_prompt, transcript_doc, audio_doc) if part)
         # 全片（未指定时间段）还是指定区间？全片直接用压缩后的整段视频，不做秒切
         is_full = (not segs) or (len(segs) == 1
                                  and segs[0][0] <= 0.5
@@ -3946,7 +4001,7 @@ class VideoComprehensionPlugin(BasePlugin):
         if profile.mode == "native" and not multi:
             try:
                 analysis, clip_note, tag, url = await _native_call()
-                return analysis, f"{profile.name} ({tag})", clip_note, url
+                return analysis, f"{profile.name} ({tag})", clip_note + audio_note, url
             except Exception as e:
                 logger.warning("[VC] native 模式失败，降级帧模式: %s", e)
                 if not result.get("grids_base64"):
@@ -3956,7 +4011,8 @@ class VideoComprehensionPlugin(BasePlugin):
                     analysis = await analyze_frames(profile, result["grids_base64"], meta,
                                                     question, ask_prompt)
                     return (analysis, f"{profile.name} (native→frames)",
-                            f"\n（原生视频模式失败，已降级为帧模式：{str(e)[:120]}）", None)
+                            f"\n（原生视频模式失败，已降级为帧模式：{str(e)[:120]}）"
+                            + audio_note, None)
                 except Exception as e2:
                     logger.error("[VC] LLM失败: %s", e2)
                     raise VideoAnalysisError(
@@ -3970,7 +4026,7 @@ class VideoComprehensionPlugin(BasePlugin):
                                             question, ask_prompt)
             label = f"{profile.name} (frames" + (" 多段)" if multi else ")")
             note = "\n（多段分析走帧模式：一次请求覆盖所有段）" if (multi and profile.mode == "native") else ""
-            return analysis, label, note, None
+            return analysis, label, note + audio_note, None
         except Exception as e:
             logger.error("[VC] LLM失败: %s", e)
             raise VideoAnalysisError(f"AI分析失败（frames: {type(e).__name__}: {e}）") from e
@@ -4019,10 +4075,10 @@ class VideoComprehensionPlugin(BasePlugin):
 
         # 转写：优先用缓存/进行中的任务，超时就不带（不卡住）
         tr = await self._get_transcript(path, self.audio_wait_sec,
-                                        skip_asr=profile.native_audio)
+                                        skip_asr=profile.native_audio or profile.audio_input)
         analysis, label, note, host_url = await self._analyze_result(
             profile, result, real, question, work,
-            transcript_doc=self._clip_transcript(tr, real))
+            transcript_doc=self._clip_transcript(tr, real), audio_source=path)
         sess.add_turn(question or "(时间段分析)", analysis)
         if host_url:
             sess.host_url = host_url

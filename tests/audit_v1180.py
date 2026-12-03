@@ -98,7 +98,7 @@ async def business_and_cache(root):
     check("未配置模型进入 failed", task.state == "failed")
     check("业务失败不显示分析完成", "视频分析失败" in body and "视频分析完成" not in body)
     check("失败不留下空视频会话", "empty" not in inst._sessions)
-    profile = type("P", (), {"mode": "frames", "name": "fake", "label": "fake"})()
+    profile = mm.ModelProfile(1, True, "fake", None, "", "frames", 1, 60)
     try:
         await inst._analyze_result(profile, {
             "duration": 1, "total_frames": 0, "grid_count": 0,
@@ -108,7 +108,7 @@ async def business_and_cache(root):
     except mm.VideoAnalysisError:
         no_frame_failed = True
     check("零有效画面不会调用模型假分析", no_frame_failed)
-    native_profile = type("P", (), {"mode": "native", "name": "native", "label": "native"})()
+    native_profile = mm.ModelProfile(1, True, "native", None, "", "native", 1, 60)
     async def fail_native(*args, **kwargs):
         raise RuntimeError("native unsupported")
     async def ok_frames(*args, **kwargs):

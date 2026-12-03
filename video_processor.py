@@ -538,6 +538,27 @@ async def extract_audio(video_path: str, out_path: str, sample_rate: int = 16000
     return out_path
 
 
+async def encode_audio_mp3(audio_path: str, out_path: str, max_bytes: int) -> float | None:
+    """压缩音频。仍超限时返回截断点（相对于传入音轨的起点）。"""
+    async def encode(bitrate: int, duration: float | None = None) -> int:
+        cmd = ["ffmpeg", "-y", "-abort_on", "empty_output", "-i", audio_path,
+               "-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", f"{bitrate}k"]
+        if duration is not None:
+            cmd.extend(["-t", f"{duration:.3f}"])
+        r = await run_subprocess([*cmd, out_path], timeout=180)
+        if r.returncode != 0 or not os.path.isfile(out_path) or not os.path.getsize(out_path):
+            raise RuntimeError(f"MP3 转码失败: {(r.stderr or '')[:300]}")
+        return os.path.getsize(out_path)
+
+    if await encode(64) <= max_bytes or await encode(24) <= max_bytes:
+        return None
+    # 给 MP3 文件头和最后一个编码帧预留空间。
+    duration = math.floor((max_bytes - 1024) / 3000 * 1000) / 1000
+    if duration <= 0 or await encode(24, duration) > max_bytes:
+        raise RuntimeError("MP3 截断后仍无法满足提交体积上限")
+    return duration
+
+
 async def detect_speech_ranges(audio_path: str, noise_db: float = -35.0,
                                min_silence: float = 0.4,
                                timeout: int = 180) -> tuple:
@@ -985,6 +1006,7 @@ async def process_video(
                 "width": width,
                 "height": height,
                 "file_size_mb": file_size_mb,
+                "raw_path": raw_path,
                 "compressed_path": compressed_path,
                 "compressed_size_mb": compressed_size_mb,
                 "compress_ratio": compress_ratio,

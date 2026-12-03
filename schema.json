@@ -155,6 +155,12 @@
         "default": "native",
         "hint": "native=传视频URL给模型；frames=本地抽帧拼图后传图片"
       },
+      "audio_input_1": {
+        "type": "switch",
+        "name": "单独提交音频",
+        "default": false,
+        "hint": "仅对真正支持音频输入的模型开启，如 Gemini 原生端点、MiMo 音频模型。开启后该组无需 ASR 文字，仍优先读取 B站官方字幕。音轨缺失或调用失败时自动回退 ASR"
+      },
       "native_audio_1": {
         "type": "switch",
         "name": "模型自带音视频理解(跳过语音识别)",
@@ -229,6 +235,12 @@
         ],
         "default": "native"
       },
+      "audio_input_2": {
+        "type": "switch",
+        "name": "单独提交音频",
+        "default": false,
+        "hint": "仅对真正支持音频输入的模型开启，如 Gemini 原生端点、MiMo 音频模型。开启后该组无需 ASR 文字，仍优先读取 B站官方字幕。音轨缺失或调用失败时自动回退 ASR"
+      },
       "native_audio_2": {
         "type": "switch",
         "name": "模型自带音视频理解(跳过语音识别)",
@@ -300,6 +312,12 @@
         "default": "native",
         "hint": "native = 走 Gemini **原生 API**（generateContent + inline_data，音视频一起理解）；frames = 传拼图（更省，且兼容性最好）"
       },
+      "audio_input_3": {
+        "type": "switch",
+        "name": "单独提交音频",
+        "default": false,
+        "hint": "仅对真正支持音频输入的模型开启，如 Gemini 原生端点、MiMo 音频模型。开启后该组无需 ASR 文字，仍优先读取 B站官方字幕。音轨缺失或调用失败时自动回退 ASR"
+      },
       "native_audio_3": {
         "type": "switch",
         "name": "模型自带音视频理解(跳过语音识别)",
@@ -370,6 +388,12 @@
           "native"
         ],
         "default": "frames"
+      },
+      "audio_input_4": {
+        "type": "switch",
+        "name": "单独提交音频",
+        "default": false,
+        "hint": "仅对真正支持音频输入的模型开启，如 Gemini 原生端点、MiMo 音频模型。开启后该组无需 ASR 文字，仍优先读取 B站官方字幕。音轨缺失或调用失败时自动回退 ASR"
       },
       "native_audio_4": {
         "type": "switch",
@@ -704,6 +728,12 @@
         "name": "ASR 额外表单字段",
         "default": {},
         "hint": "JSON 对象。ASR 走 multipart 表单，所以这里是「再往表单里塞字段」，不是 JSON body 合并。例如 {\"temperature\":0} 或 {\"language\":\"zh\"}。插件自身的 file/model/response_format 不会被覆盖"
+      },
+      "audio_input_max_mb": {
+        "type": "integer",
+        "name": "单次音频提交上限（MB）",
+        "default": 10,
+        "hint": "按 Base64 编码前的 MP3 大小计算。超过上限先降码率，仍超限则从末尾截断；无法满足上限时回退 ASR"
       },
       "audio_wait_sec": {
         "type": "integer",

@@ -9,11 +9,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
+from urllib.parse import urlsplit
 
 from openai import AsyncOpenAI
 
 # 原生视频模式的大小上限（base64 后约 ×1.33，多数厂商请求体限制在几十 MB）
 NATIVE_MAX_MB = 20
+GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
 
 def _as_dict(val) -> dict:
@@ -43,7 +46,7 @@ class ModelProfile:
     __slots__ = (
         "enabled", "group", "name", "api_base", "api_key",
         "mode", "priority", "max_video_sec", "label", "native_audio",
-        "extra_headers", "extra_body",
+        "extra_headers", "extra_body", "audio_input",
     )
 
     def __init__(self, group: int, enabled: bool, name: str,
@@ -52,7 +55,8 @@ class ModelProfile:
                  label: str = "",
                  native_audio: bool = False,
                  extra_headers: dict | None = None,
-                 extra_body: dict | None = None):
+                 extra_body: dict | None = None,
+                 audio_input: bool = False):
         self.enabled = enabled
         self.group = group
         self.name = name
@@ -64,6 +68,7 @@ class ModelProfile:
         self.label = (label or "").strip()   # 别名，供 bot 按名字指定（如 "Agnes"）
         # 该组模型是否自带音视频理解（能自己"听"）→ 决定要不要跑 ASR 转写
         self.native_audio = bool(native_audio)
+        self.audio_input = bool(audio_input)
         # 附加到每次请求的自定义头/体（OpenAI SDK 的 extra_headers / extra_body）
         self.extra_headers = extra_headers or {}
         self.extra_body = extra_body or {}
@@ -93,6 +98,7 @@ class ModelProfile:
             max_video_sec=int(sec.get(f"max_video_sec_{group}", 600)),
             label=str(sec.get(f"label_{group}", "") or ""),
             native_audio=bool(sec.get(f"native_audio_{group}", False)),
+            audio_input=bool(sec.get(f"audio_input_{group}", False)),
             extra_headers=_as_dict(sec.get(f"extra_headers_{group}")),
             extra_body=_as_dict(sec.get(f"extra_body_{group}")),
         )
@@ -150,15 +156,21 @@ async def analyze_gemini_native(profile: "ModelProfile", video_path: str,
     受 Gemini inline 请求上限约束（约 20MB，base64 后算），超了会抛错，
     由上层自动降级到帧模式。
     """
-    import os, httpx
     size_mb = os.path.getsize(video_path) / (1024 * 1024)
     if size_mb > NATIVE_MAX_MB:
         raise RuntimeError(
             f"视频 {size_mb:.1f}MB 超过 Gemini 内联上限 {NATIVE_MAX_MB}MB，已改用帧模式"
         )
     b64 = await asyncio.to_thread(_encode_video_file, video_path)
+    return await _generate_gemini(
+        profile, b64, "video/mp4", question, default_prompt) or "(无回复)"
 
-    base = (profile.api_base or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+
+async def _generate_gemini(profile: ModelProfile, b64: str, mime_type: str,
+                           question: str, default_prompt: str) -> str:
+    import httpx
+
+    base = (profile.api_base or GEMINI_BASE).rstrip("/")
     # 归一化成 Gemini 原生路径：
     #   .../v1beta/openai  → .../v1beta        （OpenAI 兼容端点）
     #   .../v1             → .../v1beta        （OpenAI 风格的 base，中转常见）
@@ -176,7 +188,7 @@ async def analyze_gemini_native(profile: "ModelProfile", video_path: str,
         "contents": [{
             "role": "user",
             "parts": [
-                {"inline_data": {"mime_type": "video/mp4", "data": b64}},
+                {"inline_data": {"mime_type": mime_type, "data": b64}},
                 {"text": f"{default_prompt}\n\n{question}"},
             ],
         }],
@@ -192,9 +204,40 @@ async def analyze_gemini_native(profile: "ModelProfile", video_path: str,
     d = r.json()
     try:
         parts = d["candidates"][0]["content"]["parts"]
-        return "".join(p.get("text", "") for p in parts) or "(无回复)"
+        return "".join(p.get("text", "") for p in parts)
     except Exception:
         raise RuntimeError(f"Gemini 返回格式异常: {str(d)[:200]}")
+
+
+async def analyze_audio_native(profile: ModelProfile, audio_path: str,
+                               question: str, default_prompt: str) -> str:
+    """独立提交音频，frames 和 native 模型组都可使用。"""
+    if not os.path.getsize(audio_path):
+        raise RuntimeError("音频文件为空")
+    audio_format = os.path.splitext(audio_path)[1].lower().lstrip(".")
+    if audio_format not in ("mp3", "wav"):
+        raise RuntimeError(f"不支持的音频格式：{audio_format}")
+    data = await asyncio.to_thread(_encode_video_file, audio_path)
+    base = (profile.api_base or "").lower()
+    if "generativelanguage" in base or "gemini" in profile.name.lower():
+        answer = await _generate_gemini(
+            profile, data, f"audio/{audio_format}", question, default_prompt)
+    else:
+        async with AsyncOpenAI(api_key=profile.api_key, base_url=profile.api_base) as client:
+            resp = await client.chat.completions.create(
+                model=profile.name,
+                messages=[{"role": "user", "content": [
+                    {"type": "input_audio", "input_audio": {"data": data, "format": audio_format}},
+                    {"type": "text", "text": f"{default_prompt}\n\n{question}"},
+                ]}],
+                timeout=180, max_tokens=4096,
+                extra_headers=profile.extra_headers or None,
+                extra_body=profile.extra_body or None,
+            )
+        answer = resp.choices[0].message.content
+    if not answer or not answer.strip():
+        raise RuntimeError("音频分析未返回文字")
+    return answer
 
 
 async def analyze_frames(profile: ModelProfile, grids: list[str],
@@ -205,7 +248,13 @@ async def analyze_frames(profile: ModelProfile, grids: list[str],
         content.append({"type": "image_url", "image_url": {"url": b, "detail": "high"}})
     tail = (default_prompt + "\n\n" + question) if default_prompt else question
     content.append({"type": "text", "text": tail})
-    async with AsyncOpenAI(api_key=profile.api_key, base_url=profile.api_base) as client:
+    base = profile.api_base
+    if profile.audio_input and (
+        urlsplit(base or "").hostname == "generativelanguage.googleapis.com"
+        or (not base and "gemini" in profile.name.lower())
+    ):
+        base = f"{GEMINI_BASE}/openai/"
+    async with AsyncOpenAI(api_key=profile.api_key, base_url=base) as client:
         resp = await client.chat.completions.create(
             model=profile.name,
             messages=[{"role": "user", "content": content}],
@@ -224,7 +273,6 @@ async def analyze_native(profile: ModelProfile, video_path: str,
     video_url 给定时直接用该公网链接（模型自行拉流，不受本地体积限制）；
     否则把本地文件 base64 内联（受 NATIVE_MAX_MB 限制）。
     """
-    import os
     # ⚠️ 硬约束：配置为 frames 的模型组**绝不能**走原生视频调用。
     #    这类模型可能根本不支持 video_url（只吃 image_url），传了会失败或行为异常。
     #    这里做防御性拦截 —— 即使将来某处调用点写错，也会立刻暴露而不是静默走错。
