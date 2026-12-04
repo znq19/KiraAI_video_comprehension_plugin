@@ -13,10 +13,6 @@
     "zh": {
       "display_name": "Video Comprehension 音视频理解",
       "description": "让你的Bot也能看视频、听音频：视频可原生多模态或抽帧分析，单独的语音、音乐或音频文件（mp3/wav/m4a/flac…）也能交给能听音频的模型组理解歌词、旋律、情绪与说话内容；附带B站视频下载功能。"
-    },
-    "en": {
-      "display_name": "Video Comprehension",
-      "description": "Let your bot watch videos and listen to audio: videos are analyzed natively or by frame grids, while standalone voice messages, music and audio files (mp3/wav/m4a/flac…) go to an audio-capable model group for lyrics, melody, mood and speech understanding. Includes Bilibili video download."
     }
   }
 }
