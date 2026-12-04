@@ -3,7 +3,7 @@
   "plugin_id": "video-comprehension",
   "version": "1.19.0",
   "author": "znq19",
-  "description": "让你的Bot也能看视频、听音乐：视频可原生多模态或抽帧分析，音频能理解歌词、旋律、情绪与说话内容；附带B站视频下载功能。",
+  "description": "让你的Bot也能看视频、听音乐：视频发送对应模型组原生多模态或抽帧分析，音频能理解歌词、旋律、情绪与说话内容；附带B站视频下载功能。",
   "repo": "https://github.com/znq19/KiraAI_video_comprehension_plugin",
   "core_version": ">=3.0.0",
   "tags": ["tools", "video", "audio", "multimodal", "speech", "bilibili"],
@@ -12,7 +12,7 @@
   "locales": {
     "zh": {
       "display_name": "Video Comprehension 音视频理解",
-      "description": "让你的Bot也能看视频、听音乐：视频可原生多模态或抽帧分析，音频能理解歌词、旋律、情绪与说话内容；附带B站视频下载功能。"
+      "description": "让你的Bot也能看视频、听音乐：视频发送对应模型组原生多模态或抽帧分析，音频能理解歌词、旋律、情绪与说话内容；附带B站视频下载功能。"
     }
   }
 }
