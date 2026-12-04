@@ -39,6 +39,12 @@
         "default": true,
         "hint": "检测到 QQ 视频（含引用/转发消息里的）立即下载到本地缓存，并在下一轮对话把路径告诉 bot，方便它直接使用。框架在拿不到视频体积时不会缓存（还会误报「超过 10MB」），此项可绕开该问题"
       },
+      "audio_analysis_enabled": {
+        "type": "switch",
+        "name": "启用纯音频理解",
+        "default": true,
+        "hint": "开启后，单独的音频（QQ 语音/音乐文件、Telegram 语音等）也会被缓存并可交给「能听音频」的模型组分析，而不只是视频里附带的音轨。关闭则只处理视频"
+      },
       "max_session_per_user": {
         "type": "integer",
         "name": "每会话最大视频数",
@@ -484,6 +490,22 @@
         "maximum": 7200,
         "hint": "0 = 自动跟随（取所有已启用模型组里最大的 max_video_sec，避免组里配了 1800 秒却被这里 600 秒先拦死）；填正数则作为独立硬上限。超过此值直接拒绝处理，不会降级"
       },
+      "max_audio_size_mb": {
+        "type": "integer",
+        "name": "最大音频大小(MB)",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 2000,
+        "hint": "纯音频（语音/音乐）的上限。0 = 跟随「最大文件大小」"
+      },
+      "max_audio_duration_sec": {
+        "type": "integer",
+        "name": "最大音频时长(秒)",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 7200,
+        "hint": "纯音频的时长上限。0 = 跟随「最大视频时长」（含自动跟随模型组的逻辑）"
+      },
       "download_timeout_sec": {
         "type": "integer",
         "name": "下载超时(秒)",
@@ -790,6 +812,12 @@
         "type": "markdown",
         "name": "默认分析提示词",
         "default": "你刚刚收到一个视频。请分析其内容，包括：\n1. 视频整体描述\n2. 关键事件时间线\n3. 值得注意的细节\n4. 语音/对话内容"
+      },
+      "audio_default_prompt": {
+        "type": "markdown",
+        "name": "默认音频提示词",
+        "default": "你刚刚收到一段音频。请分析其内容，包括：\n1. 这是什么（人声/音乐/环境音/混合）\n2. 主要内容或歌词/对话\n3. 情绪与风格\n4. 值得注意的细节（时间点）",
+        "hint": "纯音频（没有画面）时用的提示词。视频仍用上面的「默认分析提示词」——不要让模型去描述不存在的画面"
       }
     }
   },
