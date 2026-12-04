@@ -2410,9 +2410,19 @@ class VideoComprehensionPlugin(BasePlugin):
         """
         import base64 as _b64
 
+        payload = str(b64 or "")
+        # 兼容适配器可能带的包装形式：base64://xxx、data:audio/...;base64,xxx
+        if payload.startswith("base64://"):
+            payload = payload[len("base64://"):]
+        if payload.startswith("data:") and ";base64," in payload:
+            header, _, payload = payload.partition(",")
+            if not mime and ":" in header:
+                mime = header[5:].split(";", 1)[0]
+        payload = payload.strip()
+
         def _decode() -> bytes:
             try:
-                return _b64.b64decode(b64 or "")
+                return _b64.b64decode(payload)
             except Exception:
                 return b""
 
@@ -2433,9 +2443,13 @@ class VideoComprehensionPlugin(BasePlugin):
                 if mime and m in mime.lower():
                     ext = e
                     break
+            else:
+                # mime 缺失（QQ 常常不给）：按文件头猜，避免把 wav 存成 .mp3
+                ext = _sniff_audio_ext(raw)
             safe = re.sub(r"[^\w.\-]+", "_", (name or "").strip()) or f"audio{ext}"
-            if not os.path.splitext(safe)[1]:
-                safe += ext
+            if os.path.splitext(safe)[1].lower() not in _AUDIO_SUFFIXES:
+                # 名字没有音频扩展名（或与真实格式不符）→ 以内容为准补上
+                safe = (os.path.splitext(safe)[0] or "audio") + ext
             identity = hashlib.sha256(raw).hexdigest()[:16]
             async with self._session_lock(f"incoming:{identity}"):
                 path = self._find_cached(safe, identity=identity)
@@ -4553,6 +4567,30 @@ def _write_bytes(path: str, data: bytes) -> None:
     """同步写文件（供 asyncio.to_thread 调用，避免大块 base64 解码卡事件循环）。"""
     with open(path, "wb") as f:
         f.write(data)
+
+
+#: 能交给原生音频接口的扩展名（与 main.py 的 _AUDIO_EXT_RE 同源）
+_AUDIO_SUFFIXES = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".oga",
+                  ".opus", ".flac", ".amr", ".weba"}
+
+
+def _sniff_audio_ext(raw: bytes) -> str:
+    """按文件头判断音频扩展名（mime 缺失时用，避免 wav 被当成 mp3）。"""
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
+        return ".wav"
+    if raw[:4] == b"fLaC":
+        return ".flac"
+    if raw[:4] == b"OggS":
+        return ".ogg"
+    if raw[:4] == b"#!AMR":
+        return ".amr"
+    if raw[:4] == b"FORM":
+        return ".wav"
+    if raw[4:8] == b"ftyp":
+        return ".m4a"
+    if raw[:3] == b"ID3" or (raw and raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0):
+        return ".mp3"
+    return ".mp3"
 
 def _file_sha256(path: str) -> str:
     digest = hashlib.sha256()

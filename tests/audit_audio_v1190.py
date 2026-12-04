@@ -274,6 +274,16 @@ async def plugin_flow(root):
     big = base64.b64encode(b"\0" * (2 * 1024 * 1024)).decode()
     p3 = await inst._cache_inline_audio(ev.session.sid, big, mime="audio/mpeg", name="big.mp3")
     check("内联音频超过上限时不落盘", p3 == "")
+    # 包装形式与格式推断：base64:// 前缀、data URL、无 mime 的 wav 不能存成 .mp3
+    wrapped = await inst._cache_inline_audio(
+        ev.session.sid, "base64://" + base64.b64encode(open(src, "rb").read()).decode(),
+        name="wrapped.mp3")
+    check("base64:// 包装可解析", bool(wrapped) and os.path.isfile(wrapped))
+    data_url = ("data:audio/wav;base64," +
+                base64.b64encode(b"RIFF" + b"\x24\x00\x00\x00WAVEfmt " + b"\0" * 64).decode())
+    wav_path = await inst._cache_inline_audio(ev.session.sid, data_url, name="voice")
+    check("data URL 能落盘并按内容推断扩展名",
+          bool(wav_path) and wav_path.endswith(".wav"), str(wav_path))
     await inst.terminate()
 
 
