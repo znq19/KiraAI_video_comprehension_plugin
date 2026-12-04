@@ -1,18 +1,22 @@
 {
-  "display_name": "Video Comprehension 视频理解",
+  "display_name": "Video Comprehension 音视频理解",
   "plugin_id": "video-comprehension",
   "version": "1.19.0",
   "author": "znq19",
-  "description": "让你的Bot也能看视频、听音频。QQ/B站/本地视频可原生多模态或抽帧模式发送相应模型分析并可详细理解；单独的语音/音乐文件也能交给能听音频的模型组。附带B站视频下载功能。",
+  "description": "让你的Bot也能看视频、听音频：视频可原生多模态或抽帧分析，单独的语音、音乐或音频文件（mp3/wav/m4a/flac…）也能交给能听音频的模型组理解歌词、旋律、情绪与说话内容；附带B站视频下载功能。",
   "repo": "https://github.com/znq19/KiraAI_video_comprehension_plugin",
-  "core_version": ">=2.33.1",
-  "tags": ["tools", "video", "audio", "multimodal", "bilibili"],
+  "core_version": ">=3.0.0",
+  "tags": ["tools", "video", "audio", "multimodal", "speech", "bilibili"],
   "icon": "icon.png",
   "icon-dark": "icon.png",
   "locales": {
     "zh": {
-      "display_name": "Video Comprehension 视频理解",
-      "description": "让你的Bot也能看视频、听音频。QQ/B站/本地视频可原生多模态或抽帧模式发送相应模型分析并可详细理解；单独的语音/音乐文件也能交给能听音频的模型组。附带B站视频下载功能。"
+      "display_name": "Video Comprehension 音视频理解",
+      "description": "让你的Bot也能看视频、听音频：视频可原生多模态或抽帧分析，单独的语音、音乐或音频文件（mp3/wav/m4a/flac…）也能交给能听音频的模型组理解歌词、旋律、情绪与说话内容；附带B站视频下载功能。"
+    },
+    "en": {
+      "display_name": "Video Comprehension",
+      "description": "Let your bot watch videos and listen to audio: videos are analyzed natively or by frame grids, while standalone voice messages, music and audio files (mp3/wav/m4a/flac…) go to an audio-capable model group for lyrics, melody, mood and speech understanding. Includes Bilibili video download."
     }
   }
 }
