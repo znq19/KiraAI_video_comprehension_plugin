@@ -82,7 +82,8 @@ def _format_ts(seconds: float) -> str:
 
 
 def _empty_video_info() -> dict:
-    return {"duration": 0, "width": 0, "height": 0, "size": 0}
+    return {"duration": 0, "width": 0, "height": 0, "size": 0,
+            "channels": 0, "sample_rate": 0}
 
 
 def _video_info_from_result(r) -> dict:
@@ -94,14 +95,24 @@ def _video_info_from_result(r) -> dict:
         return _empty_video_info()
     duration = 0
     width, height = 0, 0
+    channels = 0
+    sample_rate = 0
     for s in info.get("streams", []):
         if s.get("codec_type") == "video":
             duration = float(s.get("duration", 0) or info.get("format", {}).get("duration", 0))
             width = int(s.get("width", 0))
             height = int(s.get("height", 0))
             break
+    for s in info.get("streams", []):
+        if s.get("codec_type") == "audio":
+            channels = int(s.get("channels", 0) or 0)
+            sample_rate = int(s.get("sample_rate", 0) or 0)
+            if not duration:
+                duration = float(s.get("duration", 0) or info.get("format", {}).get("duration", 0))
+            break
     file_size = int(info.get("format", {}).get("size", 0))
-    return {"duration": duration, "width": width, "height": height, "size": file_size}
+    return {"duration": duration, "width": width, "height": height, "size": file_size,
+            "channels": channels, "sample_rate": sample_rate}
 
 
 def _get_video_info(video_path: str) -> dict:
@@ -538,6 +549,108 @@ async def extract_audio(video_path: str, out_path: str, sample_rate: int = 16000
     return out_path
 
 
+async def compress_audio(input_path: str, output_path: str,
+                         bitrate: str = "64k") -> str:
+    """音频压缩：单声道 + AAC（体积可控，语音/音乐都能听）。
+
+    与 compress_video 同一套原子写 + 失败清理约定。
+    """
+    tmp = output_path + ".part.m4a"
+    cmd = [
+        "ffmpeg", "-y", "-i", input_path,
+        "-vn",                      # 纯音频：丢掉可能附带的封面图视频流
+        "-ac", "1",
+        "-c:a", "aac", "-b:a", bitrate,
+        tmp,
+    ]
+    try:
+        r = await run_subprocess(cmd, timeout=300)
+        if r.returncode != 0:
+            raise RuntimeError(f"音频压缩失败: {r.stderr[:500]}")
+        await asyncio.to_thread(os.replace, tmp, output_path)
+        return output_path
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+async def probe_audio(audio_path: str, max_file_mb: int = 50,
+                      max_duration_sec: int = 0) -> dict:
+    """探测音频（时长/声道/采样率/大小），并按上限校验。
+
+    返回结构与 process_video 对齐：
+        {"status": "ok" | "rejected" | "error", "error": str,
+         "duration", "channels", "sample_rate", "file_size_mb", "bit_rate"}
+    """
+    if not await asyncio.to_thread(_ensure_ffmpeg):
+        return {"status": "error", "error": "ffmpeg/ffprobe 不可用，请安装后重试"}
+    try:
+        file_size_mb = os.path.getsize(audio_path) / (1024 * 1024)
+    except OSError as e:
+        return {"status": "error", "error": f"音频文件不可读: {e}"}
+    if max_file_mb > 0 and file_size_mb > max_file_mb:
+        return {"status": "rejected",
+                "error": f"音频文件过大 ({file_size_mb:.1f}MB > {max_file_mb}MB 限制)",
+                "file_size_mb": file_size_mb}
+    info = await get_video_info_async(audio_path)
+    duration = float(info.get("duration") or 0)
+    if duration <= 0:
+        return {"status": "error", "error": "无法解析音频时长（文件可能损坏或不是音频）",
+                "file_size_mb": file_size_mb}
+    if max_duration_sec > 0 and duration > max_duration_sec:
+        return {"status": "rejected",
+                "error": f"音频时长过长 ({duration:.0f}s > {max_duration_sec}s 限制)",
+                "duration": duration, "file_size_mb": file_size_mb}
+    return {"status": "ok", "duration": duration, "file_size_mb": file_size_mb,
+            "channels": info.get("channels", 0),
+            "sample_rate": info.get("sample_rate", 0)}
+
+
+async def concat_audio(paths, out_path: str, timeout: int = 180) -> str:
+    """把多个音频片段按顺序拼成一个（多段时间段分析用）。
+
+    统一重编码成 AAC，避免不同片段编码参数不一致导致拼接失败。
+    paths 可以是路径列表（内部写临时清单）或已有的 concat 清单路径。
+    """
+    list_path = paths
+    tmp_list = ""
+    if isinstance(paths, (list, tuple)):
+        tmp_list = out_path + ".list.txt"
+        with open(tmp_list, "w", encoding="utf-8") as f:
+            for p in paths:
+                # concat demuxer 的单引号转义规则：' → '\''
+                safe = os.path.abspath(p).replace("'", "'\\''")
+                f.write(f"file '{safe}'\n")
+        list_path = tmp_list
+    tmp = out_path + ".part.m4a"
+    cmd = [
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_path,
+        "-vn", "-ac", "1", "-c:a", "aac", "-b:a", "64k",
+        tmp,
+    ]
+    try:
+        r = await run_subprocess(cmd, timeout=timeout)
+        if r.returncode != 0 or not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
+            raise RuntimeError(f"音频拼接失败: {(r.stderr or '')[:300]}")
+        await asyncio.to_thread(os.replace, tmp, out_path)
+        return out_path
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    finally:
+        if tmp_list:
+            try:
+                os.remove(tmp_list)
+            except OSError:
+                pass
+
+
 async def detect_speech_ranges(audio_path: str, noise_db: float = -35.0,
                                min_silence: float = 0.4,
                                timeout: int = 180) -> tuple:
@@ -645,6 +758,40 @@ async def slice_audio(audio_path: str, out_path: str, start: float, end: float,
     if r.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
         raise RuntimeError(f"音频切块失败: {(r.stderr or '')[:200]}")
     return out_path
+
+
+async def clip_audio(src: str, dst: str, start: float, end: float,
+                     timeout: int = 180) -> tuple:
+    """秒切音频片段（重编码，保证起点精确）。
+
+    与 clip_video 的区别：音频没有关键帧，`-c copy` 在任意位置都切不准，
+    所以这里重新编码成单声道 AAC；返回 (dst, 实际时长, 实际起点)。
+    """
+    start = max(0.0, float(start))
+    req_dur = max(0.1, float(end) - start)
+    tmp = dst + ".part.m4a"
+    cmd = [
+        "ffmpeg", "-y",
+        "-ss", f"{start:.3f}",
+        "-i", src,
+        "-t", f"{req_dur:.3f}",
+        "-vn", "-ac", "1", "-c:a", "aac", "-b:a", "64k",
+        tmp,
+    ]
+    try:
+        r = await run_subprocess(cmd, timeout=timeout)
+        if r.returncode != 0 or not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
+            raise RuntimeError(f"音频裁剪失败: {(r.stderr or '')[:300]}")
+        info = await get_video_info_async(tmp)
+        real_dur = float(info.get("duration") or req_dur)
+        await asyncio.to_thread(os.replace, tmp, dst)
+        return dst, real_dur, start
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # ── 时间戳标注 ─────────────────────────────────────────────

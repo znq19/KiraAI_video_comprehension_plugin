@@ -353,7 +353,7 @@ def build_plugin(tmpdir, cfg=None):
                       ("_locks", {}), ("_cleanup", None), ("_auto_sent", {}), ("_recent_auto", {}),
                       ("_ffmpeg_ok", False), ("_ffmpeg_task", None),
                       ("_stream_unsupported", False),
-                      ("_upload_cache", {}), ("_cached_videos", {}),
+                      ("_upload_cache", {}), ("_cached_videos", {}), ("_cached_audios", {}),
                       ("_video_failures", {}), ("_video_failure_times", {}),
                       ("_asr_tasks", {}),
                       ("_tasks", {}), ("_task_seq", {}), ("_chat_running", {}),

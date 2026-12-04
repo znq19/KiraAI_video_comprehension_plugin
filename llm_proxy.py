@@ -9,11 +9,37 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 
 from openai import AsyncOpenAI
 
 # 原生视频模式的大小上限（base64 后约 ×1.33，多数厂商请求体限制在几十 MB）
 NATIVE_MAX_MB = 20
+# 原生音频模式的上限：音频体积小得多，但不少厂商对 input_audio 同样有请求体限制
+AUDIO_MAX_MB = 20
+
+# 扩展名 → input_audio.format（OpenAI 兼容字段；厂商支持的格式各不相同）
+AUDIO_FORMAT_BY_EXT = {
+    ".mp3": "mp3", ".wav": "wav", ".m4a": "m4a", ".aac": "aac",
+    ".ogg": "ogg", ".oga": "ogg", ".opus": "opus", ".flac": "flac",
+    ".amr": "amr", ".webm": "webm", ".mp4": "m4a", ".weba": "webm",
+}
+# 扩展名 → MIME（Gemini inline_data 用）
+AUDIO_MIME_BY_EXT = {
+    ".mp3": "audio/mp3", ".wav": "audio/wav", ".m4a": "audio/mp4",
+    ".aac": "audio/aac", ".ogg": "audio/ogg", ".oga": "audio/ogg",
+    ".opus": "audio/opus", ".flac": "audio/flac", ".amr": "audio/amr",
+    ".webm": "audio/webm", ".mp4": "audio/mp4", ".weba": "audio/webm",
+}
+
+
+def audio_format(path: str) -> str:
+    return AUDIO_FORMAT_BY_EXT.get(os.path.splitext(str(path))[1].lower(), "mp3")
+
+
+def audio_mime(path: str) -> str:
+    return AUDIO_MIME_BY_EXT.get(os.path.splitext(str(path))[1].lower(), "audio/mp3")
+
 
 
 def _as_dict(val) -> dict:
@@ -135,8 +161,23 @@ def _fts(s: float) -> str:
     return f"{m:02d}:{s - m * 60:06.3f}"
 
 
-def _encode_video_file(video_path: str) -> str:
-    with open(video_path, "rb") as f:
+def build_audio_meta(duration: float = 0, channels: int = 0,
+                     sample_rate: int = 0, file_size_mb: float = 0) -> str:
+    """纯音频的元信息行（与 build_meta 的视频口径区分开）。"""
+    parts = ["【音频理解】以下是一段音频："]
+    if duration > 0:
+        parts.append(f"总时长: {duration:.1f}秒")
+    if channels > 0:
+        parts.append(f"声道: {channels}")
+    if sample_rate > 0:
+        parts.append(f"采样率: {sample_rate}Hz")
+    if file_size_mb > 0:
+        parts.append(f"体积: {file_size_mb:.1f}MB")
+    return "\n".join(parts)
+
+
+def _encode_media_file(media_path: str) -> str:
+    with open(media_path, "rb") as f:
         return base64.b64encode(f.read()).decode("utf-8")
 
 
@@ -150,13 +191,13 @@ async def analyze_gemini_native(profile: "ModelProfile", video_path: str,
     受 Gemini inline 请求上限约束（约 20MB，base64 后算），超了会抛错，
     由上层自动降级到帧模式。
     """
-    import os, httpx
+    import httpx
     size_mb = os.path.getsize(video_path) / (1024 * 1024)
     if size_mb > NATIVE_MAX_MB:
         raise RuntimeError(
             f"视频 {size_mb:.1f}MB 超过 Gemini 内联上限 {NATIVE_MAX_MB}MB，已改用帧模式"
         )
-    b64 = await asyncio.to_thread(_encode_video_file, video_path)
+    b64 = await asyncio.to_thread(_encode_media_file, video_path)
 
     base = (profile.api_base or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
     # 归一化成 Gemini 原生路径：
@@ -197,6 +238,88 @@ async def analyze_gemini_native(profile: "ModelProfile", video_path: str,
         raise RuntimeError(f"Gemini 返回格式异常: {str(d)[:200]}")
 
 
+async def analyze_audio_native(profile: ModelProfile, audio_path: str,
+                                question: str, default_prompt: str) -> str:
+    """原生音频分析（模型真的"听"音频）。
+
+    - Gemini 系：走原生 generateContent + inline_data（audio/*），
+      因为它的 OpenAI 兼容层没有 input_audio；
+    - 其它 OpenAI 兼容厂商：`input_audio` 内容段（base64 + format）。
+
+    ⚠️ 与视频一样，只对 native 模式开放：frames 组往往是纯视觉模型，
+       给它音频只会失败或行为不可预期。
+    """
+    if profile.mode != "native":
+        raise RuntimeError(
+            f"模型组「{profile.label or profile.name}」配置的是 {profile.mode} 模式，"
+            f"不允许走原生音频调用（纯音频需要能听音频的 native 模型组）"
+        )
+    size_mb = os.path.getsize(audio_path) / (1024 * 1024)
+    if size_mb > AUDIO_MAX_MB:
+        raise RuntimeError(
+            f"音频 {size_mb:.1f}MB 超过原生模式上限 {AUDIO_MAX_MB}MB（base64 后约 ×1.33）"
+        )
+    base = (profile.api_base or "").lower()
+    name_l = (profile.name or "").lower()
+    looks_gemini = ("generativelanguage" in base) or ("gemini" in name_l)
+    if looks_gemini:
+        return await _analyze_gemini_audio(profile, audio_path, question, default_prompt)
+
+    b64 = await asyncio.to_thread(_encode_media_file, audio_path)
+    async with AsyncOpenAI(api_key=profile.api_key, base_url=profile.api_base) as client:
+        resp = await client.chat.completions.create(
+            model=profile.name,
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "input_audio",
+                     "input_audio": {"data": b64, "format": audio_format(audio_path)}},
+                    {"type": "text", "text": default_prompt + "\n\n" + question},
+                ],
+            }],
+            timeout=300, max_tokens=4096,
+            extra_headers=profile.extra_headers or None,
+            extra_body=profile.extra_body or None,
+        )
+    return resp.choices[0].message.content or "(无回复)"
+
+
+async def _analyze_gemini_audio(profile: ModelProfile, audio_path: str,
+                                 question: str, default_prompt: str) -> str:
+    """Gemini 原生音频：generateContent + inline_data（audio/*）。"""
+    import httpx
+    b64 = await asyncio.to_thread(_encode_media_file, audio_path)
+    base = (profile.api_base or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+    if base.endswith("/openai"):
+        base = base[: -len("/openai")]
+    if base.endswith("/v1"):
+        base = base[: -len("/v1")] + "/v1beta"
+    if "/v1beta" not in base:
+        base = base + "/v1beta"
+    url = f"{base}/models/{profile.name}:generateContent"
+    payload = {
+        "contents": [{
+            "role": "user",
+            "parts": [
+                {"inline_data": {"mime_type": audio_mime(audio_path), "data": b64}},
+                {"text": f"{default_prompt}\n\n{question}"},
+            ],
+        }],
+    }
+    headers = {"x-goog-api-key": profile.api_key, "Content-Type": "application/json"}
+    headers.update(profile.extra_headers or {})
+    async with httpx.AsyncClient(timeout=300) as c:
+        r = await c.post(url, json={**payload, **(profile.extra_body or {})}, headers=headers)
+    if r.status_code != 200:
+        raise RuntimeError(f"Gemini 音频调用失败 HTTP {r.status_code}: {r.text[:200]}")
+    d = r.json()
+    try:
+        parts = d["candidates"][0]["content"]["parts"]
+        return "".join(p.get("text", "") for p in parts) or "(无回复)"
+    except Exception:
+        raise RuntimeError(f"Gemini 返回格式异常: {str(d)[:200]}")
+
+
 async def analyze_frames(profile: ModelProfile, grids: list[str],
                           meta: str, question: str, default_prompt: str) -> str:
     """拼图帧分析；客户端无论成功或异常都显式关闭。"""
@@ -224,7 +347,6 @@ async def analyze_native(profile: ModelProfile, video_path: str,
     video_url 给定时直接用该公网链接（模型自行拉流，不受本地体积限制）；
     否则把本地文件 base64 内联（受 NATIVE_MAX_MB 限制）。
     """
-    import os
     # ⚠️ 硬约束：配置为 frames 的模型组**绝不能**走原生视频调用。
     #    这类模型可能根本不支持 video_url（只吃 image_url），传了会失败或行为异常。
     #    这里做防御性拦截 —— 即使将来某处调用点写错，也会立刻暴露而不是静默走错。
@@ -268,7 +390,7 @@ async def analyze_native(profile: ModelProfile, video_path: str,
             raise RuntimeError(
                 f"视频 {size_mb:.1f}MB 超过原生模式上限 {NATIVE_MAX_MB}MB（base64 后约 ×1.33），已改用帧模式"
             )
-        b64 = await asyncio.to_thread(_encode_video_file, video_path)
+        b64 = await asyncio.to_thread(_encode_media_file, video_path)
         url = f"data:video/mp4;base64,{b64}"
     async with AsyncOpenAI(api_key=profile.api_key, base_url=profile.api_base) as client:
         resp = await client.chat.completions.create(

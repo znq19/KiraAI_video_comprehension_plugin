@@ -1,6 +1,6 @@
-# Video Comprehension 视频理解插件
+# Video Comprehension 音视频理解插件
 
-KiraAI 视频理解插件：自动检测 QQ 视频消息，压缩 + 三级抽帧 + 拼图分析；**语音转写**（B站官方字幕优先，模型自带音视频理解时可跳过）；支持 B 站链接下载/发送/搜索/AI 总结/**html5 直链直传**；4 组模型独立配置（原生视频 / 抽帧 / 自带音视频理解）；支持本地视频与时间段分析。
+KiraAI 音视频理解插件：自动检测 QQ 视频与**纯音频**消息，视频走压缩 + 三级抽帧 + 拼图分析，音频直接交给能听音频的模型组；**语音转写**（B站官方字幕优先，模型自带音视频理解时可跳过）；支持 B 站链接下载/发送/搜索/AI 总结/**html5 直链直传**；4 组模型独立配置（原生视频 / 抽帧 / 自带音视频理解）；支持本地音视频与时间段分析。
 
 ## 核心能力
 
@@ -14,6 +14,7 @@ KiraAI 视频理解插件：自动检测 QQ 视频消息，压缩 + 三级抽帧
 8. **会话管理** — 首轮分析 + 后续追问（`session_id`），新视频自动切换会话；**模型粘性**（追问默认沿用首次分析用的模型组）
 9. **时间段分析** — bot 可指定只看第 N~M 秒，支持一次多段（最多 5 段、每段 ≤300 秒）
 10. **B 站能力** — 链接自动下载发送（0 token）、搜索、AI 总结优先、按质量下载、html5 直链直传；**发送视频对 QQ / QQ 官方 / Telegram / Discord / 微信 / WebChat 等所有声明支持 `video` 的适配器开放**（B 站动态这类纯文本适配器会明确提示不支持）
+11. **纯音频理解（v1.19.0）** — 单独的音频（QQ 语音/音乐文件、Telegram 语音、本地 mp3 等）同样会被缓存并可交给**能听音频**的模型组分析：`native` 组走 `input_audio`（Gemini 走原生 `inline_data`），`frames` 组会被**硬拦截**（纯视觉模型不会收到音频）。音频用**独立的提示词**（不要求描述画面），时间段分析支持多段拼接，追问同样占并发槽。
 
 ## 自定义请求头 / 请求体（每组模型独立）
 
@@ -383,7 +384,6 @@ ASR 也支持自定义请求（同模型组那套用法）：
 ⚠️ 长视频若兜底转写没在 `audio_wait_sec` 内跑完，**本次分析不带转写**，但转写会**继续跑完并落盘** —— 下次追问或对同一视频做时间段分析时**零等待命中缓存**。
 
 ## 时间段分析
-
 让 bot 只看视频的某一段，不用把整片都喂给模型：
 
 ```
@@ -399,19 +399,30 @@ analyze_video(session_id="abc123", segments=[[10,30],[100,130]])   # 一次多�
 - **多段**：统一走帧模式，一次请求覆盖所有段，拼图按段分开并在底部标注「段N/M 起~止」
 - **限制**：单段 ≤300 秒、最多 5 段，超出会提示分段；`end_sec` 超出视频时长会自动截断
 
+### 纯音频的时间段
+
+音频没有关键帧，`-c copy` 在任意位置都切不准，所以走的是另一条路：
+
+- 单段：`ffmpeg -ss … -t …` **重编码**成单声道 AAC（起点精确）
+- 多段：逐段切好后用 concat demuxer 拼成一段（顺序即你传的顺序），再整体交给模型
+- 限制与视频一致（≤5 段、每段 ≤300 秒），超出音频时长自动截断
+- 音频追问会带上**上一次的结论**再问一次（同一段音频可反复听）
+
 ## 模型接口能力（重要）
 
 | 厂商 | OpenAI 兼容 `video_url` | 建议模式 | 说明 |
 |------|------------------------|----------|------|
 | 智谱 GLM | 官方示例为 **URL** 形式 | `native` 或 `frames` | 官方文档仅演示公网 URL；base64 视频未在文档中保证，失败会自动降级 `frames` |
 | 阿里 Qwen (百炼) | ✅ 支持，另有 `fps` 参数 | `native` | 本地文件支持 Base64 上传 |
-| 小米 **MiMo** | ✅ 支持（URL + base64 ≤50MB） | `native` | **原生理解图像/视频/音频/文本**，1M 上下文；接口 OpenAI 兼容，可直接配进模型组 |
+| 小米 **MiMo** | ✅ 支持（URL + base64 ≤50MB） | `native` | **原生理解图像/视频/音频/文本**，1M 上下文；接口 OpenAI 兼容，可直接配进模型组；**纯音频也走它**（`input_audio`） |
 | Google **Gemini** | ❌ **不支持 video_url**（官方只认 Files API 上传 / base64 内联 / YouTube 网址）| `frames`，或 `native`+**官方端点** | 填**官方端点** `generativelanguage.googleapis.com` 时本插件会走原生 API（`inline_data` 内联，等于"上传"）；填**第三方中转**时会明确失败并降级帧模式 —— **传 URL 会被静默忽略，模型会回答「没看到视频」** |
 | 其他 OpenAI 兼容 | 视厂商而定 | `frames` 最稳 | `native` 失败会自动降级 |
 
 **自动降级**：`native` 模式请求失败（厂商不支持 / 视频超过 20MB / 请求体过大）时，自动改用拼图帧模式重试，并在结果中标注 `native→frames`。
 
 **例外**：`api_base` 填 `generativelanguage.googleapis.com` 时会**自动改走 Gemini 原生 API**（`generateContent` + `inline_data`），不走 OpenAI 兼容层——它的兼容层只有 `image_url`/`audio`，没有 `video_url`。
+
+**纯音频**：走 OpenAI 兼容的 `input_audio`（`{data, format}`），Gemini 走原生 `inline_data`（`audio/*`）。与视频一样只对 `native` 组开放，`frames` 组会被**硬拦截**（纯视觉模型不会收到音频）；超过 20MB 会明确报错，不会静默成功。
 
 **体积限制**：`native` 会把压缩后的视频整体 base64（体积 ×1.33）塞进请求。超过 20MB 会直接走帧模式，避免请求被拒或超时。
 
@@ -450,6 +461,8 @@ analyze_video(session_id="abc123", segments=[[10,30],[100,130]])   # 一次多�
 ### 安全限制
 - `max_file_size_mb`：最大视频文件（默认 200MB）
 - `max_duration_sec`：最大视频时长 —— **默认 0 = 自动跟随**（取所有已启用模型组里最大的 `max_video_sec`）。填正数则作为独立硬上限。超过此值**直接拒绝处理**（不会降级到帧模式）
+- `max_audio_size_mb`：纯音频大小上限（默认 0 = 跟随 `max_file_size_mb`）
+- `max_audio_duration_sec`：纯音频时长上限（默认 0 = 跟随 `max_duration_sec`，所以也会跟着模型组的 `max_video_sec` 自动放宽）
 - `download_timeout_sec`：下载超时（默认 120 秒）
 
 > 时长有三处相关配置，注意别互相打架：`max_duration_sec`（硬上限，0=自动）→ 决定"能不能处理"；`max_video_sec_N`（各组）→ 决定"用哪一组"；`bili_max_download_sec` 只影响「发视频到 QQ」，不影响分析。
@@ -565,6 +578,7 @@ python3 tests/audit_static.py   # 死方法 / 悬空引用 / 配置使用扫描
 python3 tests/audit_v1180.py    # 44 项：任务、通知、缓存、Prompt、字幕、并发与清理
 python3 tests/audit_v1180_review.py  # 11 项：第二轮锁/多视频/纳秒缓存键/追问/裁剪/硬超时
 python3 tests/audit_media_v1180.py  # 30 项：真实 ffmpeg、进程 kill、回环 HTTP、B站与客户端
+python3 tests/audit_audio_v1190.py  # 34 项：音频探测/裁剪/拼接、input_audio 请求体、插件音频链路
 ```
 
 不需要 KiraAI 本体或外网（用桩件替换 `core` 包与模型调用）。媒体测试需要本机 ffmpeg/ffprobe；HTTP 测试仅启动 `127.0.0.1` 回环服务，不访问公网。
@@ -573,6 +587,17 @@ python3 tests/audit_media_v1180.py  # 30 项：真实 ffmpeg、进程 kill、回
 
 <details>
 <summary><b>📜 更新日志</b>（点击展开，共 20+ 个版本）</summary>
+
+- **1.19.0** — **从「视频理解」扩展为「音视频理解」：单独的音频也能被模型听见**
+  - 新的音频来源：`Record`（QQ/TG 语音、音乐，常见 base64）与音频文件 `File`（QQ 群/私聊文件、TG 文档，按 mime/扩展名识别，pdf/zip 不算）。
+    递归扫描引用消息与合并转发，与视频同一套 `cache_scope`（mentioned/batch/all）与缓存治理（TTL/总量/条数）。
+  - 缓存与清理：URL 来源按来源身份复用；内联 base64 按**内容哈希**落盘并去重，解码/写盘在线程池，临时文件带 pid 且失败只删自己的；
+    超过 `max_audio_size_mb` 直接跳过；分析用的 work 目录在 `finally` 里统一删除。
+  - 分析：`analyze_video` 自动识别音频来源 → `probe_audio` →（时间段则精确切段/多段拼接）→（过大则压缩）→ `analyze_audio_native`。
+    OpenAI 兼容走 `input_audio`，Gemini 走原生 `inline_data`；**`frames` 组硬拦截**，不会把音频发给纯视觉模型。
+  - 提示词区分：纯音频使用独立的 `audio_default_prompt`（不再要求「描述画面」），并附时长/声道/采样率元信息。
+  - 会话：音频会话同样有 `session_id`、时间段分析与追问（追问带上一次结论，与视频一样不占并发槽）。
+  - 配置只加 4 项：`audio_analysis_enabled`、`max_audio_size_mb`、`max_audio_duration_sec`、`audio_default_prompt`（后两者 0 = 跟随视频上限）。
 
 - **1.18.2** — **标注补标题 + 彻底去掉「下一轮补失败原因」**
   - 后台任务在下载前先 `get_bili_info`（限时 8 秒）并回写标题；1.5 秒的标注因此尽量带《标题》。

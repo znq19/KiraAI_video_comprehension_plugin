@@ -41,12 +41,14 @@ from core.utils.path_utils import get_data_path
 from process_utils import stop_process
 from video_processor import (process_video, compress_video, clip_video, download_video,
                              extract_audio, detect_speech_ranges, merge_ranges, slice_audio,
-                             get_video_info_async)
+                             get_video_info_async, probe_audio, compress_audio, clip_audio,
+                             concat_audio, normalize_segments)
 from asr import (transcribe as asr_transcribe, build_timeline_doc, ASRError,
                   normalize_segments_by_duration)
 from video_host import upload_to_any, UploadError, DEFAULT_HOSTS as DEFAULT_UPLOAD_HOSTS
-from llm_proxy import (ModelProfile, select_model, build_meta, analyze_frames,
-                       analyze_native, NATIVE_MAX_MB, _as_dict)
+from llm_proxy import (ModelProfile, select_model, build_meta, build_audio_meta,
+                       analyze_frames, analyze_native, analyze_audio_native,
+                       NATIVE_MAX_MB, AUDIO_MAX_MB, _as_dict)
 from bili_dl import (search_bili, get_bili_info, get_ai_summary, download_bili_video,
                      extract_bvid, get_bilibili_subtitle, get_bili_direct_url)
 
@@ -214,13 +216,15 @@ class VideoTask:
     __slots__ = ("task_id", "sid", "kind", "state", "created_at", "started_at",
                  "finished_at", "session_id", "title", "detail", "result", "error",
                  "progress", "asyncio_task", "cancel_requested", "budget_exceeded",
-                 "notified", "slot_released", "queue_timer", "_dup_key", "reserved")
+                 "notified", "slot_released", "queue_timer", "_dup_key", "reserved",
+                 "media_kind")
 
     def __init__(self, task_id: str, sid: str, kind: str, title: str = "", detail: str = "",
-                 dup_key: str = ""):
+                 dup_key: str = "", media_kind: str = "video"):
         self.task_id = task_id
         self.sid = sid
         self.kind = kind                  # first | segment | followup
+        self.media_kind = media_kind      # video | audio（只影响文案与提示，不影响调度）
         self.state = "queued"             # queued | running | done | failed | rejected | cancelled
         self.created_at = time.time()
         self.started_at = 0.0
@@ -262,6 +266,7 @@ class VideoComprehensionPlugin(BasePlugin):
         self._stream_unsupported = False
         self._upload_cache: dict[str, str] = {}   # 本地路径 → 已上传的公开 URL
         self._cached_videos: dict[str, list] = {}   # sid → [{orig_name, path, rel, size_mb, ts}, ...]
+        self._cached_audios: dict[str, list] = {}   # sid → 同上（纯音频：QQ 语音/音乐文件）
         self._video_failures: dict[str, dict] = {}  # sid → {原文件名: 失败原因}（供消息改写）
         self._video_failure_times: dict[str, float] = {}  # sid → 最近失败时间（30 分钟后清理）
         self._asr_tasks: dict[str, asyncio.Task] = {}   # 转写缓存 key → 进行中的任务
@@ -364,6 +369,14 @@ class VideoComprehensionPlugin(BasePlugin):
         self.send_video_quality = ss.get("send_video_quality", "low")
         self.default_prompt = ss.get("default_prompt",
             "你刚刚收到一个视频。请分析其内容，包括：\n1. 视频整体描述\n2. 关键事件时间线\n3. 值得注意的细节\n4. 语音/对话内容")
+        # 纯音频（QQ 语音/音乐文件）的默认提示词：与视频分开，避免让模型「描述画面」
+        self.audio_default_prompt = ss.get("audio_default_prompt",
+            "你刚刚收到一段音频。请分析其内容，包括：\n1. 这是什么（人声/音乐/环境音/混合）\n2. 主要内容或歌词/对话\n3. 情绪与风格\n4. 值得注意的细节（时间点）")
+        self.audio_enabled_basic = basic.get("audio_analysis_enabled", True)
+        # 音频上限默认跟随视频上限（音乐文件通常比视频小，不必单独配）
+        self.max_audio_mb = int(lm.get("max_audio_size_mb", 0) or 0) or self.max_file_mb
+        self.max_audio_duration = max(1, int(lm.get("max_audio_duration_sec", 0) or 0)
+                                      or self.max_duration)
 
         us = cfg.get("section_upload", {}) or {}
         self.upload_enabled = bool(us.get("upload_enabled", True))
@@ -741,6 +754,7 @@ class VideoComprehensionPlugin(BasePlugin):
         self._sessions.clear()
         self._sid_sessions.clear()
         self._cached_videos.clear()
+        self._cached_audios.clear()
         self._video_failures.clear()
         self._video_failure_times.clear()
         self._auto_sent.clear()
@@ -902,6 +916,12 @@ class VideoComprehensionPlugin(BasePlugin):
                     if kept:
                         fresh[sid] = kept
                 self._cached_videos = fresh
+                fresh_audio = {}
+                for sid, records in self._cached_audios.items():
+                    kept = [c for c in records if now - c.get("ts", 0) < 1800]
+                    if kept:
+                        fresh_audio[sid] = kept
+                self._cached_audios = fresh_audio
                 for sid, sent in list(self._auto_sent.items()):
                     if now - float(sent.get("ts") or 0) > 300:
                         self._auto_sent.pop(sid, None)
@@ -1225,13 +1245,14 @@ class VideoComprehensionPlugin(BasePlugin):
     # ── 提交（L1：永不阻塞） ──
 
     def _submit_task(self, sid: str, kind: str, title: str, detail: str,
-                     runner, dup_key: str = "") -> VideoTask:
+                     runner, dup_key: str = "", media_kind: str = "video") -> VideoTask:
         """建任务并立刻返回。runner 是真正的执行体（callable → coroutine）。
 
         并发闸：只对 first / segment 生效；followup 直接执行（你的决策）。
         """
         self._prune_tasks()
-        task = VideoTask(self._new_task_id(sid), sid, kind, title, detail, dup_key=dup_key)
+        task = VideoTask(self._new_task_id(sid), sid, kind, title, detail,
+                         dup_key=dup_key, media_kind=media_kind)
         # 短号按会话生成，可能跨会话相同；内部键必须独立唯一。
         self._tasks[uuid.uuid4().hex] = task
 
@@ -1483,7 +1504,7 @@ class VideoComprehensionPlugin(BasePlugin):
 
     def _notice_success(self, tasks: list) -> str:
         """成功通告：多条任务合并成一条，避免连开多轮对话。"""
-        head = ["【系统通知 · 视频分析完成】"]
+        head = [self._notice_head(tasks)]
         for t in tasks:
             line = f"{t.task_id}: " + (self._task_summary_line(t) or t.kind)
             line += f" | 用时 {int(t.elapsed)} 秒"
@@ -1501,6 +1522,18 @@ class VideoComprehensionPlugin(BasePlugin):
         if any(t.session_id for t in tasks):
             tail += "用户可用上面的 session_id 继续追问，不必重发。"
         return "\n".join(head) + "\n━━━\n" + "\n\n".join(body) + "\n━━━\n" + tail
+
+    @staticmethod
+    def _notice_head(tasks: list) -> str:
+        """通告头：全是音频任务时写「音频分析完成」，否则保持原文案（音视频混合也用原文案）。
+
+        为什么只在全音频时改：既有文案已被测试与用户习惯依赖，
+        只在明确是音频链路时区分，避免无谓改动。
+        """
+        kinds = {getattr(t, "media_kind", "video") for t in tasks}
+        if kinds == {"audio"}:
+            return "【系统通知 · 音频分析完成】"
+        return "【系统通知 · 视频分析完成】"
 
     def _notice_failure(self, task: VideoTask) -> str:
         reason = task.error or "未知原因"
@@ -1578,6 +1611,17 @@ class VideoComprehensionPlugin(BasePlugin):
 
     def _ack_submitted(self, task: VideoTask, parallel_now: int) -> str:
         total = self.max_parallel_per_chat
+        if getattr(task, "media_kind", "video") == "audio":
+            # 音频没有抽帧/转写这两步：说清实际链路，避免模型向用户许诺"抽帧"
+            return (
+                f"✅ 已开始分析音频（后台进行）\n"
+                f"{self._task_desc_line(task)}\n"
+                f"本会话并行: {max(1, parallel_now)}/{total}\n"
+                "──────────────────────\n"
+                "正在后台处理（读取音频 → 交给能听音频的模型），完成后结果会自动交给你。\n"
+                "现在只用一两句话告诉用户「正在听，稍等一下」。"
+                "不要猜音频内容、不要重复调用本工具、不要提「后台/系统/任务号」。"
+            )
         return (
             f"✅ 已开始分析视频（后台进行）\n"
             f"{self._task_desc_line(task)}\n"
@@ -1884,8 +1928,40 @@ class VideoComprehensionPlugin(BasePlugin):
                         self._spawn(self._cache_then_transcribe(sid, f, nm), name="vc_cache")
                     elif os.path.isfile(f):
                         self._remember_cached(sid, os.path.basename(f), f, f)
+                # 纯音频：同样按 cache_scope 缓存（只下载，不跑 ASR —— 框架已做过 STT）
+                if self.audio_enabled_basic:
+                    for ele in self._iter_audios(getattr(m, "chain", None)):
+                        f = str(getattr(ele, "file", "") or "")
+                        nm = str(getattr(ele, "name", "") or "")
+                        mime = str(getattr(ele, "mime", "") or "")
+                        if f.startswith(("http://", "https://")):
+                            self._spawn(self._bg_capture_audio(sid, f, nm), name="vc_cache_audio")
+                        elif os.path.isfile(f):
+                            self._remember_cached(sid, os.path.basename(f), f, f, audio=True)
+                        elif f:
+                            # QQ 的 Record 是 base64 内联数据（没有 URL）→ 落盘才能交给模型
+                            self._spawn(self._bg_capture_audio(
+                                sid, f, nm, inline=True, mime=mime), name="vc_cache_audio")
             except Exception:
                 continue
+
+    async def _bg_capture_audio(self, sid: str, src: str, name: str = "",
+                                inline: bool = False, mime: str = ""):
+        """后台缓存音频（挂后台闸，避免连发多个音频时把 CPU/带宽打满）。
+
+        inline=True 表示 src 是 base64 内联数据（QQ 的 Record），落盘后登记。
+        异常一律吞掉：缓存失败不能让后台任务带着未处理异常退出。
+        """
+        async with self._bg_gate():
+            try:
+                if inline:
+                    await self._cache_inline_audio(sid, src, mime=mime, name=name)
+                else:
+                    await self._cache_incoming_audio(sid, src, name)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning("[VC] 后台音频缓存异常: %s", e)
 
     # ── 已直发的 LLM 上下文标注（对齐音频条 inject_auto_sent_note） ──
 
@@ -2006,6 +2082,51 @@ class VideoComprehensionPlugin(BasePlugin):
 
             p.content = self._VIDEO_PLACEHOLDER_RE.sub(_sub, p.content)
 
+    # 纯音频扩展名（判断 local_path 是音频还是视频，避免把 mp3 当视频去抽帧）
+    _AUDIO_EXT_RE = re.compile(
+        r"\.(mp3|wav|m4a|aac|ogg|oga|opus|flac|amr|weba)$", re.I)
+
+    def _rewrite_audio_notes(self, event, req, sid: str) -> None:
+        """把框架渲染的音频占位补上我们缓存的本地路径。
+
+        框架对音频只做一次 STT 然后把文字塞进占位符（没配 STT 时甚至是
+        `[Speech recognition unavailable]`）：
+          - `[Record <转写>]`：文件本身完全不给模型
+          - `[File name: x, file_path: …]`：路径是框架 temp 里的副本（会被清理），
+            且超过 10MB 时只有一行占位
+        这里在原文前追加我们自己的持久缓存路径，不删原文（保留框架已有的转写）。
+
+        没缓存过就不改（保持原样）。路径按「来源身份」登记，所以按列表顺序
+        逐个对应，不按文件名猜。
+        """
+        cached = self._cached_audios.get(sid) or []
+        if not cached:
+            return
+        notes = [f"[音频已缓存: {c.get('rel','')}]" for c in cached]
+
+        prompt_idx = 0
+        for msg in (getattr(event, "messages", None) or []):
+            while prompt_idx < len(req.user_prompt) and not (
+                    req.user_prompt[prompt_idx].name == "message"
+                    and req.user_prompt[prompt_idx].source == "system"):
+                prompt_idx += 1
+            if prompt_idx >= len(req.user_prompt):
+                break
+            p = req.user_prompt[prompt_idx]; prompt_idx += 1
+            if not isinstance(p.content, str):
+                continue
+            if "[Record" not in p.content and "[File name:" not in p.content:
+                continue
+            for note in notes:
+                if note in p.content:
+                    continue
+                if "[Record" in p.content:
+                    p.content = p.content.replace("[Record", note + " [Record", 1)
+                else:
+                    p.content = p.content.replace("[File name:", note + " [File name:", 1)
+                notes.remove(note)
+                break
+
     # ── Prompt ──
 
     @on.llm_request(priority=Priority.LOW)
@@ -2026,8 +2147,14 @@ class VideoComprehensionPlugin(BasePlugin):
             self._rewrite_video_notes(event, req, sid)
         except Exception as e:
             logger.debug("[VC] 改写视频占位失败: %s", e)
+        # ①-b 纯音频：框架只给转写文本，这里补上本地路径（供能听音频的模型组分析）
+        try:
+            self._rewrite_audio_notes(event, req, sid)
+        except Exception as e:
+            logger.debug("[VC] 改写音频占位失败: %s", e)
 
-        if (not has_pending and not cached_list
+        cached_audio = self._cached_audios.get(sid) or []
+        if (not has_pending and not cached_list and not cached_audio
                 and not self._sid_sessions.get(sid)
                 and not self._video_failures.get(sid)):
             return
@@ -2037,6 +2164,10 @@ class VideoComprehensionPlugin(BasePlugin):
             first = cached_list[-1]
             hint = (f"\n【视频】已缓存的视频用 analyze_video(local_path=\"{first.get('rel','')}\") "
                     f"分析内容（画面 + 语音转写一起）")
+        elif cached_audio and self.audio_enabled_basic:
+            first = cached_audio[-1]
+            hint = (f"\n【音频】已缓存的音频用 analyze_video(local_path=\"{first.get('rel','')}\") "
+                    f"分析内容（纯音频会交给能听音频的模型组）")
         elif self.video_analysis_enabled and has_pending:
             url = self._pending[sid].get("url", "")
             if BILI_RE.search(url):
@@ -2086,6 +2217,48 @@ class VideoComprehensionPlugin(BasePlugin):
                 continue
 
     @staticmethod
+    def _is_audio_ele(ele) -> bool:
+        """判断是否为纯音频元素。
+
+        两种来源都要认：
+          - Record：QQ/TG 的语音、音乐（常是 base64）
+          - File：用户直接发的 mp3/wav/flac 等文件（QQ 群文件/私聊文件、
+            Telegram 文档都会变成 File，file 字段是 URL 或路径）
+        与视频同一风格：先认真实类名，再兼容包装类（type=record/file）。
+        文件要按扩展名/MIME 判断，普通的 pdf/zip 不能被当成音频。
+        """
+        n = type(ele).__name__
+        t = getattr(ele, "type", None)
+        tname = str(getattr(t, "name", t) or "").lower()
+        if n == "Record" or n.endswith("Record") or tname == "record":
+            return hasattr(ele, "file")
+        if n == "File" or tname == "file":
+            if not hasattr(ele, "file"):
+                return False
+            mime = str(getattr(ele, "mime", "") or "").lower()
+            if mime.startswith("audio/"):
+                return True
+            name = str(getattr(ele, "name", "") or "") or str(getattr(ele, "file", "") or "")
+            return bool(VideoComprehensionPlugin._AUDIO_EXT_RE.search(name))
+        return False
+
+    def _iter_audios(self, chain, depth: int = 0):
+        """递归遍历消息链找纯音频元素（引用 chain / 合并转发 chains 同样要扫）。"""
+        if depth > 4:
+            return
+        for ele in chain or []:
+            try:
+                if self._is_audio_ele(ele):
+                    yield ele
+                inner = getattr(ele, "chain", None)
+                if inner:
+                    yield from self._iter_audios(inner, depth + 1)
+                for c in (getattr(ele, "chains", None) or []):
+                    yield from self._iter_audios(c, depth + 1)
+            except Exception:
+                continue
+
+    @staticmethod
     def _reply_message_ids(chain) -> list:
         """取出「内层链为空」的引用元素 ID。
 
@@ -2110,11 +2283,15 @@ class VideoComprehensionPlugin(BasePlugin):
         # 只保存哈希，不把可能带签名参数的 URL 写进文件名。
         return hashlib.sha256(str(source_url).encode("utf-8")).hexdigest()[:16]
 
-    def _find_cached(self, safe_name: str, source_url: str = "") -> str:
-        """只按来源身份复用，绝不因文件名相同就错配不同视频。"""
-        if not source_url:
+    def _find_cached(self, safe_name: str, source_url: str = "", identity: str = "") -> str:
+        """只按来源身份复用，绝不因文件名相同就错配不同视频/音频。
+
+        identity 可直接给出（base64 音频没有 URL，用内容哈希当身份）。
+        """
+        ident = identity or (self._cache_identity(source_url) if source_url else "")
+        if not ident:
             return ""
-        p = os.path.join(self.other_cache_dir, f"v{self._cache_identity(source_url)}_{safe_name}")
+        p = os.path.join(self.other_cache_dir, f"v{ident}_{safe_name}")
         try:
             if os.path.isfile(p) and os.path.getsize(p) > 0:
                 return p
@@ -2122,8 +2299,13 @@ class VideoComprehensionPlugin(BasePlugin):
             pass
         return ""
 
-    def _remember_cached(self, sid: str, safe_name: str, path: str, source_url: str = ""):
-        """登记到该会话的已缓存列表（列表结构，支持一条消息里多个视频）"""
+    def _remember_cached(self, sid: str, safe_name: str, path: str, source_url: str = "",
+                         audio: bool = False):
+        """登记到该会话的已缓存列表（列表结构，支持一条消息里多个视频/音频）
+
+        audio=True 时登记进音频列表：两者分开记，视频的占位改写不会被音频污染，
+        音频也不会被当成"可抽帧的视频"。
+        """
         try:
             rel = os.path.relpath(path, get_data_path()).replace("\\", "/")
         except Exception:
@@ -2132,13 +2314,15 @@ class VideoComprehensionPlugin(BasePlugin):
             size_mb = os.path.getsize(path) / (1024 * 1024)
         except Exception:
             size_mb = 0.0
-        failures = self._video_failures.get(sid)
-        if failures is not None:
-            failures.pop(safe_name, None)
-            if not failures:
-                self._video_failures.pop(sid, None)
-                self._video_failure_times.pop(sid, None)
-        lst = self._cached_videos.setdefault(sid, [])
+        if not audio:
+            failures = self._video_failures.get(sid)
+            if failures is not None:
+                failures.pop(safe_name, None)
+                if not failures:
+                    self._video_failures.pop(sid, None)
+                    self._video_failure_times.pop(sid, None)
+        store = self._cached_audios if audio else self._cached_videos
+        lst = store.setdefault(sid, [])
         for c in lst:
             if c.get("path") == path:
                 c["ts"] = time.time()
@@ -2155,41 +2339,139 @@ class VideoComprehensionPlugin(BasePlugin):
             return "超过单文件大小上限"
         return f"下载失败（{type(e).__name__}）"
 
-    async def _cache_incoming_video(self, sid: str, url: str, name: str = "") -> str:
-        """把收到的视频下载到本地缓存目录，供 bot 直接使用（返回本地路径）
+    async def _cache_incoming_media(self, sid: str, url: str, name: str = "",
+                                    audio: bool = False) -> str:
+        """把收到的媒体（视频 / 纯音频）下载到本地缓存目录，供 bot 直接使用。
 
-        框架在 file_size 缺失时不会缓存视频（且文案会误导成"超过 10MB"），
-        这里自己下下来并记住路径，下一轮对话告诉 bot。
+        框架在 file_size 缺失时不会缓存视频（且文案会误导成"超过 10MB"）；
+        纯音频则只会被 STT 成文字。这里自己下下来并记住路径，下一轮对话告诉 bot。
+
+        audio=True 走音频分支：扩展名白名单、音频上限、登记到音频列表；
+        其余逻辑（按来源身份复用、并发去重、失败记录）与视频完全一致。
         """
         try:
             os.makedirs(self.other_cache_dir, exist_ok=True)
-            safe = re.sub(r"[^\w.\-]+", "_", (name or "").strip()) or "video.mp4"
-            if not re.search(r"\.(mp4|mov|mkv|webm|avi|flv|m4v|ts|wmv)$", safe, re.I):
-                safe += ".mp4"
+            if audio:
+                safe = re.sub(r"[^\w.\-]+", "_", (name or "").strip()) or "audio.mp3"
+                if not re.search(r"\.(mp3|wav|m4a|aac|ogg|oga|opus|flac|amr|webm|weba)$", safe, re.I):
+                    safe += ".mp3"
+                max_mb = self.max_audio_mb
+            else:
+                safe = re.sub(r"[^\w.\-]+", "_", (name or "").strip()) or "video.mp4"
+                if not re.search(r"\.(mp4|mov|mkv|webm|avi|flv|m4v|ts|wmv)$", safe, re.I):
+                    safe += ".mp4"
+                max_mb = self.cache_max_file_mb
             identity = self._cache_identity(url)
             async with self._session_lock(f"incoming:{identity}"):
-                existing = self._find_cached(safe, url)
+                existing = self._find_cached(safe, url, identity=identity)
                 if existing:
-                    self._remember_cached(sid, safe, existing, url)
-                    logger.info("[VC] 视频已在缓存中，按来源复用: %s", os.path.basename(existing))
+                    self._remember_cached(sid, safe, existing, url, audio=audio)
+                    logger.info("[VC] %s已在缓存中，按来源复用: %s",
+                                "音频" if audio else "视频", os.path.basename(existing))
                     return existing
                 path = os.path.join(self.other_cache_dir, f"v{identity}_{safe}")
-                max_bytes = int(self.cache_max_file_mb * 1024 * 1024) if self.cache_max_file_mb > 0 else 0
+                max_bytes = int(max_mb * 1024 * 1024) if max_mb > 0 else 0
                 try:
                     await download_video(url, path, timeout=self.dl_timeout, max_bytes=max_bytes)
                 except Exception as de:
-                    self._video_failures.setdefault(sid, {})[safe] = self._explain_failure(de)
-                    self._video_failure_times[sid] = time.time()
+                    if not audio:
+                        self._video_failures.setdefault(sid, {})[safe] = self._explain_failure(de)
+                        self._video_failure_times[sid] = time.time()
                     raise
                 if os.path.exists(path) and os.path.getsize(path) > 0:
-                    self._remember_cached(sid, safe, path, url)
-                    logger.info("[VC] 视频已缓存(%d): %s (%.2fMB)",
-                                len(self._cached_videos.get(sid) or []), os.path.basename(path),
-                                os.path.getsize(path) / (1024 * 1024))
+                    self._remember_cached(sid, safe, path, url, audio=audio)
+                    store = self._cached_audios if audio else self._cached_videos
+                    logger.info("[VC] %s已缓存(%d): %s (%.2fMB)",
+                                "音频" if audio else "视频", len(store.get(sid) or []),
+                                os.path.basename(path), os.path.getsize(path) / (1024 * 1024))
                     return path
-                logger.warning("[VC] 视频缓存后文件为空: %s", url)
+                logger.warning("[VC] %s缓存后文件为空: %s", "音频" if audio else "视频", url)
         except Exception as e:
-            logger.warning("[VC] 视频缓存失败: %s", e)
+            logger.warning("[VC] %s缓存失败: %s", "音频" if audio else "视频", e)
+        return ""
+
+    async def _cache_incoming_video(self, sid: str, url: str, name: str = "") -> str:
+        """视频入口（保持既有签名与行为不变）。"""
+        return await self._cache_incoming_media(sid, url, name, audio=False)
+
+    async def _cache_incoming_audio(self, sid: str, url: str, name: str = "") -> str:
+        """纯音频入口：下载并登记到音频缓存列表。"""
+        return await self._cache_incoming_media(sid, url, name, audio=True)
+
+    async def _cache_inline_audio(self, sid: str, b64: str, mime: str = "",
+                                  name: str = "") -> str:
+        """把内联音频（QQ 的 Record 是 base64）落盘并登记。
+
+        与 _cache_incoming_media 共用同一套身份/去重/登记逻辑，
+        但身份是**内容哈希**（内联数据没有 URL），同样并发只写一次。
+
+        性能：base64 解码与写盘都在线程里（大语音可达数 MB，不能卡事件循环）；
+        超过音频大小上限直接放弃（与 URL 来源同一条限制，防止把磁盘写满）。
+        """
+        import base64 as _b64
+
+        payload = str(b64 or "")
+        # 兼容适配器可能带的包装形式：base64://xxx、data:audio/...;base64,xxx
+        if payload.startswith("base64://"):
+            payload = payload[len("base64://"):]
+        if payload.startswith("data:") and ";base64," in payload:
+            header, _, payload = payload.partition(",")
+            if not mime and ":" in header:
+                mime = header[5:].split(";", 1)[0]
+        payload = payload.strip()
+
+        def _decode() -> bytes:
+            try:
+                return _b64.b64decode(payload)
+            except Exception:
+                return b""
+
+        raw = await asyncio.to_thread(_decode)
+        if not raw:
+            return ""
+        max_mb = self.max_audio_mb
+        if max_mb > 0 and len(raw) > max_mb * 1024 * 1024:
+            logger.warning("[VC] 内联音频 %.1fMB 超过上限 %dMB，跳过缓存",
+                           len(raw) / (1024 * 1024), max_mb)
+            return ""
+        try:
+            os.makedirs(self.other_cache_dir, exist_ok=True)
+            ext = ".mp3"
+            for e, m in ((".mp3", "mpeg"), (".wav", "wav"), (".m4a", "mp4"),
+                         (".ogg", "ogg"), (".opus", "opus"), (".flac", "flac"),
+                         (".amr", "amr"), (".webm", "webm")):
+                if mime and m in mime.lower():
+                    ext = e
+                    break
+            else:
+                # mime 缺失（QQ 常常不给）：按文件头猜，避免把 wav 存成 .mp3
+                ext = _sniff_audio_ext(raw)
+            safe = re.sub(r"[^\w.\-]+", "_", (name or "").strip()) or f"audio{ext}"
+            if os.path.splitext(safe)[1].lower() not in _AUDIO_SUFFIXES:
+                # 名字没有音频扩展名（或与真实格式不符）→ 以内容为准补上
+                safe = (os.path.splitext(safe)[0] or "audio") + ext
+            identity = hashlib.sha256(raw).hexdigest()[:16]
+            async with self._session_lock(f"incoming:{identity}"):
+                path = self._find_cached(safe, identity=identity)
+                if not path:
+                    path = os.path.join(self.other_cache_dir, f"v{identity}_{safe}")
+                    tmp = f"{path}.part.{os.getpid()}"
+                    try:
+                        await asyncio.to_thread(_write_bytes, tmp, raw)
+                        await asyncio.to_thread(os.replace, tmp, path)
+                    except BaseException:
+                        # 写一半失败：只删自己的临时文件，绝不动已有缓存
+                        try:
+                            os.remove(tmp)
+                        except OSError:
+                            pass
+                        raise
+                self._remember_cached(sid, safe, path, identity, audio=True)
+                logger.info("[VC] 内联音频已落盘: %s (%.2fMB)",
+                            os.path.basename(path), len(raw) / (1024 * 1024))
+                return path
+        except Exception as e:
+            logger.warning("[VC] 内联音频落盘失败: %s", e)
         return ""
 
     def _any_group_needs_stt(self) -> bool:
@@ -2606,6 +2888,24 @@ class VideoComprehensionPlugin(BasePlugin):
                             self._remember_cached(sid, os.path.basename(u), u, u)
                 elif os.path.isfile(url):
                     self._remember_cached(sid, os.path.basename(url), url, url)
+
+        # 纯音频（Record/音频文件）：与视频完全同一套 cache_scope 语义
+        #   all → 每条消息就缓存；batch/mentioned → 交给 _on_batch_cache
+        if self.audio_enabled_basic and self.auto_cache_video and self.cache_scope == "all":
+            try:
+                for ele in self._iter_audios(chain_top):
+                    f = str(getattr(ele, "file", "") or "")
+                    nm = str(getattr(ele, "name", "") or "")
+                    mime = str(getattr(ele, "mime", "") or "")
+                    if f.startswith(("http://", "https://")):
+                        self._spawn(self._bg_capture_audio(sid, f, nm), name="vc_cache_audio")
+                    elif os.path.isfile(f):
+                        self._remember_cached(sid, os.path.basename(f), f, f, audio=True)
+                    elif f:
+                        self._spawn(self._bg_capture_audio(
+                            sid, f, nm, inline=True, mime=mime), name="vc_cache_audio")
+            except Exception:
+                pass
 
     # ────────────── 工具1：search_bili_video ──────────────
 
@@ -3086,9 +3386,11 @@ class VideoComprehensionPlugin(BasePlugin):
 
     @register.tool(
         name="analyze_video",
-        description=("分析视频内容。支持聊天平台视频/B站视频/本地路径。首次返回session_id，追问传回。"
+        description=("分析视频或音频内容。支持聊天平台视频/语音消息/B站视频/本地音视频路径。首次返回session_id，追问传回。"
                      "只看某一段时间就传 start_sec/end_sec（数字秒）；一次看多段传 segments=[[起,止],...]（最多5段、每段≤300秒）。"
-                     "时间段分析会复用已下载的视频，不会重新下载。"
+                     "时间段分析会复用已下载的文件，不会重新下载。"
+                     "纯音频（语音/音乐/mp3 等）走同一工具：会交给能听音频的模型组，"
+                     "这时不要描述画面，也不要把听不清的内容编造成歌词或对话。"
                      "【重要】首次分析是**后台进行**的：本工具会立刻返回一句「已开始分析」，"
                      "你这时只要告诉用户「正在看，稍等一下」即可，**绝对不要猜测或编造视频内容**；"
                      "分析完成后系统会把结果送给你，那时再正式回答用户。"
@@ -3142,6 +3444,7 @@ class VideoComprehensionPlugin(BasePlugin):
 
         sid = self._sid(event)
         if not sid: return "无法获取会话ID"
+        audio_mode = False
 
         # ① 已有 session_id：轻量分支（不下载、不抽帧）
         if session_id:
@@ -3155,6 +3458,8 @@ class VideoComprehensionPlugin(BasePlugin):
                     model_spec=profile_spec, sess=sess,
                     title=sess.title, detail=f"时间段 {self._seg_label(segs)}")
             if question:
+                # 音频会话的追问同样要调用模型（不是视频那种"拼图已在内存"的秒回），
+                # 所以照样占并发槽，避免一个群连问多个音频把 CPU/带宽打满。
                 return await self._submit_or_run(
                     sid, "followup", question=question, model_spec=profile_spec,
                     sess=sess, title=sess.title)
@@ -3182,12 +3487,20 @@ class VideoComprehensionPlugin(BasePlugin):
                 if os.path.isfile(resolved): source_url = resolved
                 else: return f"⚠️ 找不到文件: {local_path}（相对路径以 data/ 为基准）"
             source_type = "local"
+            audio_mode = bool(self._AUDIO_EXT_RE.search(source_url))
         else:
             pend = self._pending.pop(sid, None)
             if pend:
                 source_url = pend["url"]; source_type = "onebot"
                 m = BVID_RE.search(source_url)
                 if m: bvid = m.group(0); source_type = "bilibili"
+                # 纯音频占位没有 URL（QQ 的 Record 是 base64）→ 用已落盘的缓存
+                if str(pend.get("kind") or "") == "audio" and not source_url.startswith(("http://", "https://")):
+                    cached_a = self._cached_audios.get(sid) or []
+                    if cached_a and os.path.isfile((cached_a[-1] or {}).get("path", "")):
+                        source_url = cached_a[-1]["path"]
+                        source_type = "local"
+                        audio_mode = True
             else:
                 # 兜底：用该会话最近缓存的视频
                 # （插件 reload 后 _pending 会被清空，但缓存文件还在）
@@ -3196,6 +3509,12 @@ class VideoComprehensionPlugin(BasePlugin):
                     latest = cached[-1]
                     if os.path.isfile(latest.get("path", "")):
                         source_url = latest["path"]; source_type = "local"
+                if not source_url:
+                    # 再兜底：最近缓存的纯音频（同样在 reload 后仍然可用）
+                    cached_a = self._cached_audios.get(sid) or []
+                    if cached_a and os.path.isfile((cached_a[-1] or {}).get("path", "")):
+                        source_url = cached_a[-1]["path"]; source_type = "local"
+                        audio_mode = True
                 if not source_url:
                     olds = self._list_sessions(sid)
                     if olds:
@@ -3242,6 +3561,12 @@ class VideoComprehensionPlugin(BasePlugin):
         if source_type == "bilibili":
             title = bvid
             detail = "B站视频"
+        elif audio_mode:
+            title = os.path.basename(source_url) or "音频"
+            for c in (self._cached_audios.get(sid) or [])[::-1]:
+                if c.get("path") == source_url and c.get("orig_name"):
+                    title = str(c["orig_name"]); break
+            detail = "纯音频"
         else:
             title = os.path.basename(source_url) or "视频"
             # 本地/QQ 视频：尽量用缓存里记录的原始文件名（更可读）
@@ -3249,6 +3574,9 @@ class VideoComprehensionPlugin(BasePlugin):
                 if c.get("path") == source_url and c.get("orig_name"):
                     title = str(c["orig_name"]); break
             detail = ""
+        if audio_mode:
+            # 音频没有 B站流程，用固定来源类型交给执行体分流
+            source_type = "audio"
         return await self._submit_or_run(
             sid, "first", question=question, model_spec=profile_spec,
             sess_id=sess_id, source_url=source_url, source_type=source_type,
@@ -3281,6 +3609,9 @@ class VideoComprehensionPlugin(BasePlugin):
         # （否则会与形参撞名 → TypeError，时间段分析会 100% 失败）
         for _k in ("segs", "segments", "question", "model_spec", "sess", "title", "detail"):
             kw.pop(_k, None)
+        # 媒体类型只影响文案（音频通告/受理提示），不改变调度
+        media_kind = "audio" if ((sess is not None and getattr(sess, "source", "") == "audio")
+                                 or kw.get("source_type") == "audio") else "video"
 
         run_sync = (kind == "followup" and not self.async_followup) \
             or (kind != "followup" and not self.async_analyze)
@@ -3295,14 +3626,15 @@ class VideoComprehensionPlugin(BasePlugin):
 
         if run_sync:
             return await self._run_sync(kind, sid, sess=sess, question=question,
-                                        segs=segs, model_spec=model_spec, **kw)
+                                        segs=segs, model_spec=model_spec,
+                                        media_kind=media_kind, **kw)
 
         # ── 异步提交 ──
         task = self._submit_task(
             sid, kind, title, detail,
             runner=lambda t: self._execute(t, kind, sess=sess, question=question,
                                            segs=segs, model_spec=model_spec, **kw),
-            dup_key=dup_key)
+            dup_key=dup_key, media_kind=media_kind)
         if task.state == "queued":
             return self._ack_queued(task)
         return self._ack_submitted(task, self._running_count(sid))
@@ -3340,7 +3672,8 @@ class VideoComprehensionPlugin(BasePlugin):
         return None
 
     async def _run_sync(self, kind: str, sid: str, sess=None, question: str = "",
-                        segs=None, model_spec=None, **kw) -> str:
+                        segs=None, model_spec=None, media_kind: str = "video",
+                        **kw) -> str:
         """同步执行：用 **本插件自己的软预算** 兜住，与框架工具超时脱钩。
 
         即使被框架 wait_for 掐断，任务也会转后台并最终发通告（实测有效）。
@@ -3351,7 +3684,7 @@ class VideoComprehensionPlugin(BasePlugin):
             kw.get("detail", "") or "",
             runner=lambda t: self._execute(t, kind, sess=sess, question=question,
                                            segs=segs, model_spec=model_spec, **kw),
-            dup_key="")
+            dup_key="", media_kind=media_kind)
         # 同步模式下不让它触发「完成通告」，避免与工具返回重复
         task.notified = True
         try:
@@ -3394,6 +3727,12 @@ class VideoComprehensionPlugin(BasePlugin):
         if kind == "segment":
             task.progress = "正在按时间段抽帧分析"
             task.session_id = sess.session_id if sess else ""
+            if sess is not None and getattr(sess, "source", "") == "audio":
+                # 音频会话没有拼图，不能走视频的抽帧路径
+                task.progress = "正在按时间段分析音频"
+                return await self._audio_analyze(sess.session_id, task.sid,
+                                                 sess.source_url, question,
+                                                 segments=segs, model_spec=model_spec)
             return await self._segment_analyze(sess, question, segs, model_spec)
 
         # first
@@ -3402,6 +3741,16 @@ class VideoComprehensionPlugin(BasePlugin):
         source_type = kw.get("source_type") or "local"
         bvid = kw.get("bvid") or ""
         deep = bool(kw.get("deep"))
+
+        # 纯音频：不下载视频、不抽帧、不转写（模型自己听），走独立的最小链路
+        if source_type == "audio" or (
+                source_type == "local" and self._AUDIO_EXT_RE.search(source_url)
+                and os.path.isfile(source_url) and not bvid):
+            task.progress = "正在读取音频"
+            task.session_id = sess_id
+            return await self._audio_analyze(sess_id, task.sid, source_url,
+                                             question, segments=segs,
+                                             model_spec=model_spec)
 
         # 本地已有缓存就直接用（M1：避免同一视频下载两次）
         source_url, source_type, bvid = self._prefer_local(source_url, source_type, bvid,
@@ -3613,6 +3962,118 @@ class VideoComprehensionPlugin(BasePlugin):
             hint = (f"\n💡 大小上限 {self.max_file_mb}MB 可在"
                     f"「安全限制 → 最大视频文件大小」调整。")
         return f"⚠️ {err}{hint}"
+
+    # ── 纯音频分析（音视频理解的「音频」半边） ──
+
+    @staticmethod
+    def _audio_reject_hint(result: dict, max_mb: int, max_sec: int) -> str:
+        err = str(result.get("error") or "无法处理")
+        if "过大" in err:
+            return f"⚠️ {err}\n💡 大小上限 {max_mb}MB 可在「安全限制 → 最大音频大小」调整。"
+        if "时长" in err:
+            return f"⚠️ {err}\n💡 时长上限 {max_sec}s 可在「安全限制 → 最大音频时长」调整。"
+        return f"⚠️ {err}"
+
+    async def _audio_analyze(self, sess_id, sid, path, question, segments=None,
+                             model_spec=None):
+        """纯音频分析：探测 → （必要时压缩）→ 交给能听音频的模型组。
+
+        与视频链路的同构点：会话、时间段、并发闸、软预算、结果文案都复用；
+        不同点：没有抽帧/拼图/ASR 转写（模型自己听），所以只有 native 一条路。
+        """
+        if not self._profiles:
+            raise VideoAnalysisError("未配置模型")
+        if not path or not os.path.isfile(path):
+            raise VideoAnalysisError(f"音频文件不存在: {path}")
+
+        probe = await probe_audio(path, max_file_mb=self.max_audio_mb,
+                                  max_duration_sec=self.max_audio_duration)
+        if probe.get("status") == "rejected":
+            raise VideoAnalysisError(self._audio_reject_hint(
+                probe, self.max_audio_mb, self.max_audio_duration))
+        if probe.get("status") != "ok":
+            raise VideoAnalysisError(f"音频处理失败：{probe.get('error')}")
+        duration = float(probe.get("duration") or 0)
+        # 上限按「真正发给模型的那份」判定：多段拼接后可能比原文件大，
+        # 所以这里只拦明显过大的原文件，其余交给下面的体积保护压缩。
+        if self.max_audio_mb > 0 and float(probe.get("file_size_mb") or 0) > self.max_audio_mb:
+            raise VideoAnalysisError(self._audio_reject_hint(
+                {"error": f"音频文件过大 ({float(probe.get('file_size_mb') or 0):.1f}MB > "
+                          f"{self.max_audio_mb}MB 限制)"},
+                self.max_audio_mb, self.max_audio_duration))
+        # 时间段：按真实时长截断（与视频同一套归一化）
+        real = []
+        for s, e in (normalize_segments(segments, duration) if segments else []):
+            e2 = min(e, duration)
+            if e2 - s >= 0.05:
+                real.append((s, e2))
+        if segments and not real:
+            raise VideoAnalysisError(f"时间段超出音频时长（音频共 {duration:.1f}s）")
+
+        profile = model_spec or select_model(self._profiles, duration, self.default_model)
+        if not profile:
+            raise VideoAnalysisError("无合适模型")
+
+        work = os.path.join(self.other_cache_dir,
+                            f"audio_{sess_id}_{uuid.uuid4().hex[:6]}")
+        os.makedirs(work, exist_ok=True)
+        try:
+            send_path = path
+            if real:
+                # 音频没有关键帧，必须重编码才能切准；多段拼成一段先后顺序的片段
+                pieces = []
+                for i, (s, e) in enumerate(real):
+                    dst = os.path.join(work, f"clip_{i}.m4a")
+                    await clip_audio(path, dst, s, e)
+                    pieces.append(dst)
+                if len(pieces) == 1:
+                    send_path = pieces[0]
+                else:
+                    send_path = await concat_audio(pieces, os.path.join(work, "clips.m4a"))
+            # 体积保护：超过上传/内联上限就先压（64k 单声道足够听清内容）
+            if os.path.getsize(send_path) > 8 * 1024 * 1024:
+                small = os.path.join(work, "small.m4a")
+                try:
+                    send_path = await compress_audio(send_path, small, bitrate="64k")
+                except Exception as e:
+                    logger.warning("[VC] 音频压缩失败，按原文件发送: %s", e)
+            # 压完仍超过原生上限 → 明确失败（绝不静默发一个被截断/假成功的请求）
+            final_mb = os.path.getsize(send_path) / (1024 * 1024)
+            if final_mb > AUDIO_MAX_MB:
+                raise VideoAnalysisError(
+                    f"音频处理后仍有 {final_mb:.1f}MB，超过模型原生上限 {AUDIO_MAX_MB}MB；"
+                    f"可用 start_sec/end_sec 只分析其中一段")
+
+            meta = build_audio_meta(duration=duration,
+                                    channels=int(probe.get("channels") or 0),
+                                    sample_rate=int(probe.get("sample_rate") or 0),
+                                    file_size_mb=float(probe.get("file_size_mb") or 0))
+            prompt = self.audio_default_prompt
+            range_line = self._range_line(real, duration)
+            try:
+                analysis = await analyze_audio_native(
+                    profile, send_path, f"{meta}\n\n{question or '请分析这段音频'}",
+                    prompt)
+            except Exception as e:
+                raise VideoAnalysisError(
+                    f"AI分析失败（{profile.label or profile.name}: "
+                    f"{type(e).__name__}: {str(e)[:200]}）") from e
+        finally:
+            await asyncio.to_thread(shutil.rmtree, work, ignore_errors=True)
+
+        sess = VideoSession(sess_id, sid, "audio", path) if sess_id not in self._sessions \
+            else self._sessions[sess_id]
+        sess.duration = duration
+        sess.analysis = analysis
+        sess.analysis_model = f"{profile.name} (audio)"
+        sess.analysis_mode = "native_audio"
+        sess.model_tag = profile.label or str(profile.group)
+        self._register_session(sess, sid)
+        return (f"🎧 音频分析完成\n📌 session_id={sess_id}\n━━━\n"
+                f"{range_line}"
+                f"⏱ {duration:.1f}s | 📦 {float(probe.get('file_size_mb') or 0):.1f}MB\n"
+                f"🤖 {sess.analysis_model}\n━━━\n{analysis}\n━━━\n"
+                f"💡 追问用 session_id=\"{sess_id}\"")
 
     async def _vision(self, sess_id, sid, stype, surl, bvid, question,
                       segments=None, model_spec=None):
@@ -4049,6 +4510,11 @@ class VideoComprehensionPlugin(BasePlugin):
         if model_spec:                                   # 本次显式换了模型 → 更新会话
             sess.model_tag = profile.label or str(profile.group)
 
+        # 纯音频会话：追问就是把同一段音频再交给能听音频的模型组，
+        # 带上之前的结论作为上下文（音频本身没被回收，随时可再听）。
+        if (sess.source or "") == "audio":
+            return await self._audio_followup(sess, profile, question)
+
         # M3：拼图被 LRU 回收后仍可追问 —— 退化为「基于已有分析文本 + 转写」作答，
         #     而不是直接拒绝（原先会回「只有xx结果，深度分析后可追问画面」）。
         if not sess.grids_base64:
@@ -4081,6 +4547,20 @@ class VideoComprehensionPlugin(BasePlugin):
         return (f"🤖 {profile.name} | session={sess.session_id}\n"
                 f"{self._link_line(sess.host_url)}━━━\n{ans}")
 
+    async def _audio_followup(self, sess, profile, question) -> str:
+        """音频会话的追问：同一段音频 + 上一次结论作为上下文，再问一次。"""
+        path = sess.source_url
+        if not path or not os.path.isfile(path):
+            raise VideoAnalysisError("音频文件已失效（可能被缓存清理），请重新发送或重新分析")
+        ctx = f"之前的结论: {sess.analysis[:1500]}\n\n追问: {question}"
+        try:
+            ans = await analyze_audio_native(profile, path, ctx, self.audio_default_prompt)
+        except Exception as e:
+            raise VideoAnalysisError(f"追问失败: {type(e).__name__}: {e}") from e
+        sess.add_turn(question, ans)
+        return (f"🤖 {profile.name} (audio) | session={sess.session_id}\n"
+                f"━━━\n{ans}")
+
     def reload_cfg(self, cfg: dict):
         """热重载配置：只重读配置项，保留会话、缓存任务与已探测状态"""
         try:
@@ -4094,6 +4574,35 @@ def _ts(s: float) -> str:
 
 
 # ── NapCat stream 工具函数（模块级，供类内方法调用） ──────────
+
+def _write_bytes(path: str, data: bytes) -> None:
+    """同步写文件（供 asyncio.to_thread 调用，避免大块 base64 解码卡事件循环）。"""
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+#: 能交给原生音频接口的扩展名（与 main.py 的 _AUDIO_EXT_RE 同源）
+_AUDIO_SUFFIXES = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".oga",
+                  ".opus", ".flac", ".amr", ".weba"}
+
+
+def _sniff_audio_ext(raw: bytes) -> str:
+    """按文件头判断音频扩展名（mime 缺失时用，避免 wav 被当成 mp3）。"""
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
+        return ".wav"
+    if raw[:4] == b"fLaC":
+        return ".flac"
+    if raw[:4] == b"OggS":
+        return ".ogg"
+    if raw[:4] == b"#!AMR":
+        return ".amr"
+    if raw[:4] == b"FORM":
+        return ".wav"
+    if raw[4:8] == b"ftyp":
+        return ".m4a"
+    if raw[:3] == b"ID3" or (raw and raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0):
+        return ".mp3"
+    return ".mp3"
 
 def _file_sha256(path: str) -> str:
     digest = hashlib.sha256()
