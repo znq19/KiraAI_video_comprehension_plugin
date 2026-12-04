@@ -3494,7 +3494,13 @@ class VideoComprehensionPlugin(BasePlugin):
                 source_url = pend["url"]; source_type = "onebot"
                 m = BVID_RE.search(source_url)
                 if m: bvid = m.group(0); source_type = "bilibili"
-                audio_mode = str(pend.get("kind") or "") == "audio"
+                # 纯音频占位没有 URL（QQ 的 Record 是 base64）→ 用已落盘的缓存
+                if str(pend.get("kind") or "") == "audio" and not source_url.startswith(("http://", "https://")):
+                    cached_a = self._cached_audios.get(sid) or []
+                    if cached_a and os.path.isfile((cached_a[-1] or {}).get("path", "")):
+                        source_url = cached_a[-1]["path"]
+                        source_type = "local"
+                        audio_mode = True
             else:
                 # 兜底：用该会话最近缓存的视频
                 # （插件 reload 后 _pending 会被清空，但缓存文件还在）
@@ -3721,6 +3727,12 @@ class VideoComprehensionPlugin(BasePlugin):
         if kind == "segment":
             task.progress = "正在按时间段抽帧分析"
             task.session_id = sess.session_id if sess else ""
+            if sess is not None and getattr(sess, "source", "") == "audio":
+                # 音频会话没有拼图，不能走视频的抽帧路径
+                task.progress = "正在按时间段分析音频"
+                return await self._audio_analyze(sess.session_id, task.sid,
+                                                 sess.source_url, question,
+                                                 segments=segs, model_spec=model_spec)
             return await self._segment_analyze(sess, question, segs, model_spec)
 
         # first

@@ -268,8 +268,7 @@ async def plugin_flow(root):
     check("落盘文件被登记进音频列表",
           any(c.get("path") == p1 for c in (inst._cached_audios.get(ev.session.sid) or [])))
     check("落盘后无残留 .part 临时文件",
-          not [f for f in os.listdir(inst.other_cache_dir) if ".part" in f])
-    # 超上限的内联音频直接放弃缓存（与 URL 来源同一条限制）
+          not [f for f in os.listdir(inst.other_cache_dir) if ".part" in f])    # 超上限的内联音频直接放弃缓存（与 URL 来源同一条限制）
     inst.max_audio_mb = 1
     big = base64.b64encode(b"\0" * (2 * 1024 * 1024)).decode()
     p3 = await inst._cache_inline_audio(ev.session.sid, big, mime="audio/mpeg", name="big.mp3")
@@ -287,6 +286,48 @@ async def plugin_flow(root):
     await inst.terminate()
 
 
+async def segment_flow(root):
+    """音频会话的时间段/追问必须走音频链路，不能误入视频抽帧。"""
+    inst, mm = sc.build_plugin(str(root / "seg"), {"notice_coalesce_sec": 0,
+                                                   "max_parallel_per_chat": 3})
+    inst.ctx.publish_notice = lambda sid, chain, is_mentioned=True: sc._fake_notice(
+        [], sid, chain)
+    inst._profiles = [llm_proxy.ModelProfile(
+        group=1, enabled=True, name="mimo", api_base="https://x/v1", api_key="k",
+        mode="native", priority=1, max_video_sec=600, label="M")]
+    inst.other_cache_dir = str(root / "seg_cache")
+    os.makedirs(inst.other_cache_dir, exist_ok=True)
+    src = make_audio(root / "long.mp3", 6)
+    sid = "qq:gm:seg"
+    sess = mm.VideoSession("sess_audio", sid, "audio", str(src))
+    sess.duration = 6.0
+    sess.analysis = "之前的结论"
+    sess.analysis_model = "M (audio)"
+    inst._register_session(sess, sid)
+
+    calls = []
+
+    async def fake_native(profile, path, question, prompt):
+        calls.append((path, question))
+        return "片段回答"
+
+    inst._audio_analyze.__globals__["analyze_audio_native"] = fake_native
+    inst._segment_analyze = lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError("音频会话不能走视频抽帧"))
+
+    task = types.SimpleNamespace(sid=sid, task_id="V1", session_id="")
+    r = await inst._execute(task, "segment", sess=sess, question="这段说了什么",
+                            segs=[(1.0, 3.0)])
+    check("音频时间段走音频链路（不误入抽帧）", "音频分析完成" in r, r[:80])
+    check("音频时间段真的调用了模型", bool(calls), str(calls)[:100])
+
+    calls.clear()
+    r2 = await inst._followup(sess, "再详细点")
+    check("音频追问带上次结论", bool(calls) and "之前的结论" in calls[0][1], str(calls)[:120])
+    check("音频追问返回结果", "片段回答" in r2, repr(r2[:80]))
+    await inst.terminate()
+
+
 def main():
     root = tempfile.mkdtemp(prefix="vc_audio_")
     root_path = Path(root)
@@ -295,6 +336,7 @@ def main():
         request_shape(root_path)
         asyncio.run(audio_primitives(root_path))
         asyncio.run(plugin_flow(root_path))
+        asyncio.run(segment_flow(root_path))
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print("\n" + "=" * 60)
