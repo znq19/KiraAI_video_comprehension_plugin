@@ -49,7 +49,7 @@ from asr import (transcribe as asr_transcribe, build_timeline_doc, ASRError,
 from video_host import upload_to_any, UploadError, DEFAULT_HOSTS as DEFAULT_UPLOAD_HOSTS
 from llm_proxy import (ModelProfile, select_model, build_meta, build_audio_meta,
                        analyze_frames, analyze_native, analyze_audio_native,
-                       analyze_chat, analyze_audio_chat,
+                       analyze_chat, analyze_audio_chat, _is_official_gemini,
                        AUDIO_MAX_MB, _as_dict)
 from bili_dl import (search_bili, get_bili_info, get_ai_summary, download_bili_video,
                      extract_bvid, get_bilibili_subtitle, get_bili_direct_url,
@@ -4971,12 +4971,15 @@ class VideoComprehensionPlugin(BasePlugin):
         fq = (getattr(sess, "first_question", "") or "").strip() or "请完整分析这段视频"
         return f"{ask}\n\n{fq}"
 
-    async def _first_video_url(self, sess) -> str:
+    async def _first_video_url(self, sess, profile=None) -> str:
         """按首轮实际传输方式重建 native 会话的视频素材（失败按 fallback 链兜底）。
 
         first_media_mode: base64 / direct(B站直链) / upload(上传链接)
+        官方 Gemini 原生接口只吃内联（inline_data），URL 会被拒 → 优先 base64。
         """
         mode = (getattr(sess, "first_media_mode", "") or "base64").lower()
+        if profile is not None and _is_official_gemini(profile):
+            mode = "base64"
 
         async def _direct():
             if not (getattr(sess, "bvid", "") and self.bili_direct_url):
@@ -5013,7 +5016,7 @@ class VideoComprehensionPlugin(BasePlugin):
                 logger.debug("[VC] 重放首轮视频（%s）失败: %s", getattr(fn, "__name__", "?"), e)
         return ""
 
-    async def _first_media_part(self, sess):
+    async def _first_media_part(self, sess, profile=None):
         """重放首轮媒体 → messages content 段列表；拿不到返回 None。
 
         frames：关键帧拼图（image_url）×N（内存没有就现补一次）
@@ -5040,18 +5043,18 @@ class VideoComprehensionPlugin(BasePlugin):
                       for b in grids]
             return parts
         if kind == "native":
-            url = await self._first_video_url(sess)
+            url = await self._first_video_url(sess, profile)
             if not url:
                 return None
             return [{"type": "video_url", "video_url": {"url": url}}]
         return None
 
-    async def _followup_first(self, sess):
+    async def _followup_first(self, sess, profile=None):
         """首轮问答的两条消息（user 带媒体 + assistant 结论）；不可用时返回 None。"""
         if (sess.source or "") == "audio" or not sess.analysis:
             return None
         try:
-            parts = await self._first_media_part(sess)
+            parts = await self._first_media_part(sess, profile)
         except Exception as e:
             logger.debug("[VC] 重放首轮媒体失败: %s", e)
             parts = None
@@ -5173,7 +5176,7 @@ class VideoComprehensionPlugin(BasePlugin):
         if not (sess.analysis or sess.transcript_doc):
             raise VideoAnalysisError("该会话的可用资料已过期（分析与转写都没了），请重新发送视频或重新分析")
 
-        first = await self._followup_first(sess)
+        first = await self._followup_first(sess, profile)
         supplement = None
         if need_frames:
             supplement = await self._supplement_frames(sess, frame_ranges)

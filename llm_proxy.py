@@ -619,11 +619,92 @@ async def analyze_frames(profile: ModelProfile, grids: list[str],
 #  会话级追问（多轮对话）
 # ══════════════════════════════════════════════════════════════
 
-async def analyze_chat(profile: ModelProfile, messages: list) -> str:
-    """OpenAI 兼容的多轮对话（messages 原样发；content 可以是 str 或多模态段列表）。
+def _to_gemini_contents(messages: list) -> list:
+    """OpenAI 风格 messages → Gemini 原生 contents（user/model；system 并入首条 user）。
 
-    追问走这里：历史 = system 视频资料 + 首轮问答 + 之前的追问问答，末尾是本次问题。
+    content 支持 str 或 [{type:text|image_url|video_url}]；data URI → inline_data，
+    普通 URL → file_data（官方 Gemini 只认 Files API / GCS / YouTube 链接）。
     """
+    contents = []
+    sys_texts = []
+    for m in (messages or []):
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        content = m.get("content")
+        if role == "system":
+            if isinstance(content, str) and content.strip():
+                sys_texts.append(content.strip())
+            continue
+        g_role = "model" if role == "assistant" else "user"
+        parts = []
+        if isinstance(content, str):
+            parts.append({"text": content})
+        elif isinstance(content, list):
+            for p in content:
+                if not isinstance(p, dict):
+                    continue
+                pt = p.get("type")
+                if pt == "text":
+                    parts.append({"text": p.get("text") or ""})
+                elif pt in ("image_url", "video_url"):
+                    iu = p.get(pt) or {}
+                    url = iu.get("url") if isinstance(iu, dict) else ""
+                    default_mime = "image/jpeg" if pt == "image_url" else "video/mp4"
+                    if isinstance(url, str) and url.startswith("data:"):
+                        head, _, data = url.partition(",")
+                        mime = head[5:].split(";")[0] or default_mime
+                        parts.append({"inline_data": {"mime_type": mime, "data": data}})
+                    elif isinstance(url, str) and url:
+                        parts.append({"file_data": {"mime_type": default_mime,
+                                                    "file_uri": url}})
+        if not parts:
+            parts.append({"text": ""})
+        contents.append({"role": g_role, "parts": parts})
+    if sys_texts:
+        sys_join = "\n\n".join(sys_texts)
+        for c in contents:
+            if c.get("role") == "user":
+                c["parts"].insert(0, {"text": sys_join})
+                break
+    return contents
+
+
+async def _gemini_chat_call(profile: ModelProfile, messages: list) -> str:
+    """官方 Gemini 端点的多轮对话（原生 generateContent；支持 inline_data 图片/视频）。"""
+    import httpx
+    contents = _to_gemini_contents(messages)
+    payload = {"contents": contents}
+    headers = {"x-goog-api-key": profile.api_key, "Content-Type": "application/json"}
+    headers.update(profile.extra_headers or {})
+
+    async def _post():
+        async with httpx.AsyncClient(timeout=300) as c:
+            return await c.post(_gemini_url(profile),
+                                json={**payload, **(profile.extra_body or {})},
+                                headers=headers)
+
+    r = await _with_retry(_post)
+    if r.status_code != 200:
+        raise NativeCallError(
+            f"Gemini 对话调用失败 HTTP {r.status_code}: {r.text[:200]}", r.status_code)
+    d = r.json()
+    try:
+        parts = d["candidates"][0]["content"]["parts"]
+        return "".join(p.get("text", "") for p in parts) or "(无回复)"
+    except Exception:
+        raise RuntimeError(f"Gemini 返回格式异常: {str(d)[:200]}")
+
+
+async def analyze_chat(profile: ModelProfile, messages: list) -> str:
+    """多轮对话（messages 原样发；content 可以是 str 或多模态段列表）。
+
+    追问走这里：首轮（媒体+文字）+ 首轮结论 + 之前的追问问答 + 本次问题。
+    官方 Gemini 端点走原生 generateContent（OpenAI 兼容层不吃 video_url）。
+    """
+    if _is_official_gemini(profile):
+        return await _gemini_chat_call(profile, messages)
+
     async def _call():
         async with AsyncOpenAI(api_key=profile.api_key, base_url=profile.api_base) as client:
             return await client.chat.completions.create(

@@ -622,6 +622,34 @@ async def llm_checks(root):
     check("Gemini 原生 URL 归一化（/v1 → /v1beta）",
           llm_proxy._gemini_url(prof).startswith("https://relay.example/v1beta/models/"), llm_proxy._gemini_url(prof))
 
+    # 官方 Gemini 端点：多轮追问走原生 generateContent（OpenAI 兼容层不吃 video_url）
+    contents = llm_proxy._to_gemini_contents([
+        {"role": "user", "content": [
+            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}},
+            {"type": "text", "text": "首轮"}]},
+        {"role": "assistant", "content": "结论"},
+        {"role": "user", "content": "追问"},
+    ])
+    check("Gemini 对话：messages → contents（video inline_data + model 角色 + 多轮）",
+          len(contents) == 3 and contents[0]["role"] == "user"
+          and contents[0]["parts"][0] == {"inline_data": {"mime_type": "video/mp4", "data": "AAAA"}}
+          and contents[1] == {"role": "model", "parts": [{"text": "结论"}]}
+          and contents[2] == {"role": "user", "parts": [{"text": "追问"}]}, str(contents)[:200])
+    gem_called = []
+
+    async def fake_gem_chat(p, msgs):
+        gem_called.append(msgs)
+        return "GEMINI-CHAT"
+
+    orig_gc = llm_proxy._gemini_chat_call
+    llm_proxy._gemini_chat_call = fake_gem_chat
+    try:
+        out_g = await llm_proxy.analyze_chat(official, [{"role": "user", "content": "hi"}])
+        check("官方 Gemini 的 analyze_chat 走原生 generateContent",
+              out_g == "GEMINI-CHAT" and len(gem_called) == 1, str(out_g))
+    finally:
+        llm_proxy._gemini_chat_call = orig_gc
+
     cfg = {"section_model_1": {"enabled_1": True, "model_name_1": "m", "api_base_1": "x",
                                "api_key_1": "k", "mode_1": "native", "priority_1": 1,
                                "max_video_sec_1": 60}}

@@ -454,7 +454,7 @@ analyze_video(session_id="abc123", segments=[[10,30],[100,130]])   # 一次多�
 | 智谱 GLM | 官方示例为 **URL** 形式 | `native` 或 `frames` | 官方文档仅演示公网 URL；base64 视频未在文档中保证，失败会自动降级 `frames` |
 | 阿里 Qwen (百炼) | ✅ 支持，另有 `fps` 参数 | `native` | 本地文件支持 Base64 上传 |
 | 小米 **MiMo** | ✅ 支持（URL + base64 ≤50MB） | `native` | **原生理解图像/视频/音频/文本**，1M 上下文；接口 OpenAI 兼容，可直接配进模型组；**纯音频也走它**（`input_audio`） |
-| Google **Gemini** | ❌ **不支持 video_url**（官方只认 Files API 上传 / base64 内联 / YouTube 网址）| `frames`，或 `native`+**官方端点** | 填**官方端点** `generativelanguage.googleapis.com` 时本插件会走原生 API（`inline_data` 内联，等于"上传"）；填**第三方中转**时会明确失败并降级帧模式 —— **传 URL 会被静默忽略，模型会回答「没看到视频」** |
+| Google **Gemini** | ❌ **不支持 video_url**（官方只认 Files API 上传 / base64 内联 / YouTube 网址）| `frames`，或 `native`+**官方端点** | 填**官方端点** `generativelanguage.googleapis.com` 时本插件会走原生 API（`inline_data` 内联，等于"上传"；追问的多轮对话也走原生 generateContent，因为 OpenAI 兼容层不吃 video_url）；填**第三方中转**时会明确失败并降级帧模式 —— **传 URL 会被静默忽略，模型会回答「没看到视频」** |
 | 其他 OpenAI 兼容 | 视厂商而定 | `frames` 最稳 | `native` 失败会自动降级 |
 
 **自动降级**：`native` 模式请求失败（厂商不支持 / 视频超过 20MB / 请求体过大）时，自动改用拼图帧模式重试，并在结果中标注 `native→frames`。
