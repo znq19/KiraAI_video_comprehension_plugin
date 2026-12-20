@@ -812,6 +812,30 @@ async def session_followup_checks(root):
           and am[-1] == {"role": "user", "content": "说了什么"}, str(am)[:200])
     check("音频追问返回结果", "音频答复" in ra, ra[:60])
 
+    # ⑥ AI 总结会话（kind=none + bvid）：追问时按需补拼图 → 同样带帧
+    nsess = mm.VideoSession("sn2", "sid", "bilibili", "https://www.bilibili.com/video/BVx")
+    nsess.duration = 2.0; nsess.analysis = "AI总结结论"; nsess.first_question = "请分析这个视频"
+    nsess.bvid = "BVx"; nsess.cid = 1
+    nsess.first_media_kind = "none"; nsess.first_media_mode = "none"
+    inst._register_session(nsess, "sid")
+    orig_ensure = inst._ensure_session_grids
+
+    async def fake_ensure(s):
+        s.grids_base64 = ["data:image/jpeg;base64,AAAA"]
+        return True
+
+    inst._ensure_session_grids = fake_ensure
+    try:
+        calls.clear()
+        await inst._followup(nsess, "画面里有什么")
+        mn = calls[-1]
+        check("AI 总结会话（kind=none + bvid）追问 → 按需补拼图并带帧",
+              isinstance(mn[0].get("content"), list)
+              and any(p.get("type") == "image_url" for p in mn[0]["content"]),
+              str(mn[0])[:160])
+    finally:
+        inst._ensure_session_grids = orig_ensure
+
     # ⑤ 会话归属：别的聊天拿同一个 session_id 会被拒（不会串上下文）
     class _OtherEv:
         def __init__(self):

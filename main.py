@@ -4197,6 +4197,7 @@ class VideoComprehensionPlugin(BasePlugin):
     def _build_ai_result(self, sess_id, sid, url, info, ai):
         sess = VideoSession(sess_id, sid, "bilibili", url)
         sess.title = info.get("title", ""); sess.duration = info.get("duration", 0)
+        sess.bvid = str(info.get("bvid", "") or ""); sess.cid = int(info.get("cid", 0) or 0)
         sess.bili_ai_summary = ai; self._register_session(sess, sid)
         s = ai.get("summary", "")
         outline = "\n".join(
@@ -4936,6 +4937,7 @@ class VideoComprehensionPlugin(BasePlugin):
                 return False
         if not path:
             return False
+        sess.compressed_path = path          # 记下来（后续 need_frames+时间段 补帧要用本地文件）
         work = os.path.join(os.path.dirname(path), f"fup_{uuid.uuid4().hex[:6]}")
         os.makedirs(work, exist_ok=True)
         try:
@@ -5022,6 +5024,8 @@ class VideoComprehensionPlugin(BasePlugin):
         """
         kind = (getattr(sess, "first_media_kind", "") or
                 ("frames" if sess.grids_base64 else "native"))
+        if kind == "none" and getattr(sess, "bvid", ""):
+            kind = "frames"          # B站 AI 总结会话：有 bvid 就能按需补拼图
         if kind == "frames":
             grids = list(sess.grids_base64 or [])
             if not grids:
