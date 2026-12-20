@@ -542,7 +542,9 @@ async def download_bili_video(bvid, out_dir, info=None, cookie="",
             has_audio = False
 
     if has_audio:
-        merge_path = out_dir / f".{fpath.stem}_merge.mp4"
+        # 非隐藏名（崩溃遗留时才会被缓存清理按条数/TTL 回收，
+        # 隐藏的 `.x_merge.mp4` 会被 _scan_cache 的隐藏豁免规则永远跳过）
+        merge_path = out_dir / f"{fpath.stem}_merge.mp4"
         try:
             r = await run_subprocess([
                 "ffmpeg", "-y", "-i", str(vpath), "-i", str(apath),

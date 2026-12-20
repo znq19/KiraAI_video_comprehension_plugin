@@ -629,6 +629,53 @@ async def llm_checks(root):
     check("ModelProfile 不再限制 max_tokens（由模型默认）", not hasattr(p2, "max_tokens"))
 
 
+# ── I. 缓存产物与清理上限覆盖 ────────────────────────────────
+
+async def cleanup_coverage_checks():
+    print("\n── I. 缓存产物都受清理上限约束 ──")
+    tmp = tempfile.mkdtemp(prefix="v120_cleanup_")
+    try:
+        inst, mm = sc.build_plugin(tmp, {})
+        d = os.path.join(tmp, "cache"); os.makedirs(d)
+
+        def touch(rel, size=10, age=1):
+            full = os.path.join(d, rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            if rel.endswith("/"):
+                os.makedirs(full, exist_ok=True)
+                open(os.path.join(full, "x.mp4"), "wb").write(b"x" * size)
+            else:
+                open(full, "wb").write(b"x" * size)
+            t = time.time() - age
+            os.utime(full, (t, t))
+
+        for n in ("BV1a.mp4", "BV1a_audio.m4a", "BV1a_medium.mp4", "BV1a.mp4.part",
+                  "BV1a.mp4.part.parts/", "BV1a_merge.mp4", "analysis_s_ab/",
+                  "seg_1_ab/", "fup_ab/", "send_BV1a_x_1.mp4", ".asr_k1/",
+                  ".transcripts/a.json", ".transcripts/b.json", ".ffmpeg/x"):
+            touch(n)
+        inst._asr_tasks.clear()
+        want = {"BV1a.mp4", "BV1a_audio.m4a", "BV1a_medium.mp4", "BV1a.mp4.part",
+                "BV1a.mp4.part.parts", "BV1a_merge.mp4", "analysis_s_ab", "seg_1_ab",
+                "fup_ab", "send_BV1a_x_1.mp4", ".asr_k1",
+                os.path.join(".transcripts", "a.json"), os.path.join(".transcripts", "b.json")}
+        # max_files=1：除了最新的 1 个，其余都应被列出删除
+        res = set(inst._scan_cache(d, 1, 100, "t"))
+        check("清理覆盖：所有产物名都能被 _scan_cache 看到（_audio.m4a / analysis_* / _merge / .asr_* / .transcripts/*.json）",
+              len(want - res) <= 1, f"missing={sorted(want - res)}")
+        check("清理：.ffmpeg 始终豁免", ".ffmpeg" not in res)
+        check("清理：bili_dl 合并临时文件用非隐藏名（崩溃遗留能被回收）",
+              "BV1a_merge.mp4" in want and "BV1a_merge.mp4" in res)
+        inst._asr_tasks["k1"] = asyncio.create_task(asyncio.sleep(30))
+        prot = inst._active_cache_entries()
+        check("清理保护：活动 ASR 的 .asr_* 与 .transcripts 文件受保护",
+              ".asr_k1" in prot and os.path.join(".transcripts", "k1.json") in prot)
+        inst._asr_tasks["k1"].cancel()
+        inst._asr_tasks.clear()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 # ── H. 配置默认值 / schema 对齐 ──────────────────────────────
 
 def config_checks():
@@ -704,6 +751,7 @@ async def main():
         await native_chain_checks(root)
         await upload_checks(root)
         await llm_checks(root)
+        await cleanup_coverage_checks()
         config_checks()
     finally:
         shutil.rmtree(root, ignore_errors=True)
