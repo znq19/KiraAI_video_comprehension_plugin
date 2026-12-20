@@ -3,6 +3,12 @@ LLM 代理 — 多模型路由 + API 调用
 
 每组模型固定 mode（native / frames），API Key 直接传入，
 并支持自定义额外请求头（extra_headers）与额外请求体（extra_body）。
+
+v1.20.0 起：
+  - 所有调用带 429/5xx/超时 退避重试（第三方中转常见 502 "accounts exhausted"）
+  - Gemini 第三方中转**自动适配**：先试 OpenAI 兼容 video_url，失败/假成功再试原生
+    generateContent（按 base_url+model 记住成功路径，下次直接走对的那条）
+  - 假成功校验：视频请求的 prompt_tokens 明显过低 → 判定服务端忽略了视频 → 换下一条
 """
 from __future__ import annotations
 
@@ -10,6 +16,7 @@ import asyncio
 import base64
 import json
 import os
+import urllib.parse
 
 from openai import AsyncOpenAI
 
@@ -41,7 +48,6 @@ def audio_mime(path: str) -> str:
     return AUDIO_MIME_BY_EXT.get(os.path.splitext(str(path))[1].lower(), "audio/mp3")
 
 
-
 def _as_dict(val) -> dict:
     """把配置里的 JSON 字段统一成 dict。
 
@@ -69,7 +75,7 @@ class ModelProfile:
     __slots__ = (
         "enabled", "group", "name", "api_base", "api_key",
         "mode", "priority", "max_video_sec", "label", "native_audio",
-        "extra_headers", "extra_body",
+        "extra_headers", "extra_body", "max_tokens",
     )
 
     def __init__(self, group: int, enabled: bool, name: str,
@@ -78,7 +84,8 @@ class ModelProfile:
                  label: str = "",
                  native_audio: bool = False,
                  extra_headers: dict | None = None,
-                 extra_body: dict | None = None):
+                 extra_body: dict | None = None,
+                 max_tokens: int = 4096):
         self.enabled = enabled
         self.group = group
         self.name = name
@@ -93,6 +100,11 @@ class ModelProfile:
         # 附加到每次请求的自定义头/体（OpenAI SDK 的 extra_headers / extra_body）
         self.extra_headers = extra_headers or {}
         self.extra_body = extra_body or {}
+        # 最大输出 tokens（GLM-5.3-Flash 有 reasoning_tokens，长视频可能被 4096 截断）
+        try:
+            self.max_tokens = max(256, int(max_tokens or 4096))
+        except (TypeError, ValueError):
+            self.max_tokens = 4096
 
     @classmethod
     def from_cfg(cls, cfg: dict, group: int):
@@ -121,6 +133,7 @@ class ModelProfile:
             native_audio=bool(sec.get(f"native_audio_{group}", False)),
             extra_headers=_as_dict(sec.get(f"extra_headers_{group}")),
             extra_body=_as_dict(sec.get(f"extra_body_{group}")),
+            max_tokens=int(sec.get(f"max_tokens_{group}", 4096) or 4096),
         )
 
 
@@ -152,7 +165,8 @@ def build_meta(duration: float = 0, total_frames: int = 0,
         parts.append(f"场景变化: {scene_count}次")
     if timestamps:
         parts.append(f"帧时间: {_fts(timestamps[0])} ~ {_fts(timestamps[-1])}")
-    parts.append("\n每帧左上角标注了：时间戳(MM:SS.mmm)、帧类型([I]关键帧/[P])、#帧序号。拼图从左到右从上到下按时间排列。")
+    parts.append("\n每帧左上角标注了：时间戳(MM:SS.mmm)、帧类型([I]关键帧/[S]场景切换/[P])、#帧序号。"
+                 "拼图从左到右从上到下按时间排列。")
     return "\n".join(parts)
 
 
@@ -181,16 +195,142 @@ def _encode_media_file(media_path: str) -> str:
         return base64.b64encode(f.read()).decode("utf-8")
 
 
-async def analyze_gemini_native(profile: "ModelProfile", video_path: str,
-                                 question: str, default_prompt: str) -> str:
-    """Gemini **原生** generateContent（inline_data 传视频）。
+# ══════════════════════════════════════════════════════════════
+#  重试 / 假成功校验 / 传输路径记忆
+# ══════════════════════════════════════════════════════════════
 
-    Gemini 的 OpenAI 兼容层不支持 video_url，但原生 API 支持把视频/音频
-    直接内联进来（音视频一起理解）。这里用 Gemini 原生格式调用。
+class NativeCallError(RuntimeError):
+    """原生调用失败（带 HTTP 状态码，便于判断是否可重试）。"""
 
-    受 Gemini inline 请求上限约束（约 20MB，base64 后算），超了会抛错，
-    由上层自动降级到帧模式。
+    def __init__(self, msg: str, status_code: int | None = None):
+        super().__init__(msg)
+        self.status_code = status_code
+
+
+def _is_transient_error(e: Exception) -> bool:
+    """是否值得退避重试：429/5xx、连接/超时、以及中转常见的 overloaded/exhausted。"""
+    status = getattr(e, "status_code", None)
+    if status in (408, 409, 425, 429, 500, 502, 503, 504):
+        return True
+    name = type(e).__name__.lower()
+    if any(k in name for k in ("timeout", "connection", "transport", "network")):
+        return True
+    try:
+        import httpx as _httpx
+        if isinstance(e, (_httpx.TimeoutException, _httpx.TransportError)):
+            return True
+    except Exception:
+        pass
+    low = str(e).lower()
+    return any(k in low for k in ("overloaded", "exhausted", "try again",
+                                  "temporarily unavailable", "rate limit",
+                                  "timed out", "timeout"))
+
+
+async def _with_retry(fn, attempts: int = 3, base_delay: float = 1.0):
+    """执行 fn；对瞬时错误最多重试 attempts 次（退避 1s、2s…）。"""
+    last = None
+    for i in range(attempts):
+        try:
+            return await fn()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            last = e
+            if i + 1 >= attempts or not _is_transient_error(e):
+                raise
+            await asyncio.sleep(base_delay * (i + 1))
+    raise last  # pragma: no cover
+
+
+def _check_video_tokens(prompt_tokens, duration) -> None:
+    """假成功校验：视频请求的 prompt_tokens 低得离谱 → 服务端把视频丢了。
+
+    实测（6 分钟 360p 视频）：GLM 30015 tokens；Gemini 中转 33054；
+    被中转静默丢弃时只有 ~319（模型会胡编内容）。
+    阈值取 max(400, 时长秒×15)，比实测最低值（~83 tokens/s）低 5 倍以上。
     """
+    if not prompt_tokens or not duration:
+        return
+    try:
+        pt = int(prompt_tokens)
+        dur = float(duration)
+    except (TypeError, ValueError):
+        return
+    if dur < 2:
+        return
+    floor = max(400, int(dur * 15))
+    if pt < floor:
+        raise NativeCallError(
+            f"疑似服务端忽略了视频输入（prompt_tokens={pt} < {floor}，时长 {dur:.0f}s）")
+
+
+def _check_audio_tokens(prompt_tokens, duration) -> None:
+    """音频版假成功校验（保守阈值：时长秒×2，最低 30）。"""
+    if not prompt_tokens or not duration:
+        return
+    try:
+        pt = int(prompt_tokens)
+        dur = float(duration)
+    except (TypeError, ValueError):
+        return
+    if dur < 2:
+        return
+    floor = max(30, int(dur * 2))
+    if pt < floor:
+        raise NativeCallError(
+            f"疑似服务端忽略了音频输入（prompt_tokens={pt} < {floor}，时长 {dur:.0f}s）")
+
+
+# (api_base|model) → 上次成功的传输方式（"openai" / "gemini"）
+_NATIVE_PATH_HINT: dict[str, str] = {}
+
+
+def _profile_key(profile) -> str:
+    return f"{(getattr(profile, 'api_base', '') or '').rstrip('/').lower()}|" \
+           f"{(getattr(profile, 'name', '') or '').lower()}"
+
+
+def _remember_native_path(profile, kind: str) -> None:
+    _NATIVE_PATH_HINT[_profile_key(profile)] = kind
+    if len(_NATIVE_PATH_HINT) > 64:
+        for k in list(_NATIVE_PATH_HINT)[: len(_NATIVE_PATH_HINT) - 64]:
+            _NATIVE_PATH_HINT.pop(k, None)
+
+
+def _is_official_gemini(profile) -> bool:
+    return "generativelanguage.googleapis.com" in (profile.api_base or "").lower()
+
+
+def _looks_gemini(profile) -> bool:
+    base = (profile.api_base or "").lower()
+    name_l = (profile.name or "").lower()
+    return ("generativelanguage" in base) or ("gemini" in name_l)
+
+
+def _gemini_base(profile) -> str:
+    """把 api_base 归一化成 Gemini 原生路径前缀（.../v1beta）。"""
+    base = (profile.api_base or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+    if base.endswith("/openai"):
+        base = base[: -len("/openai")]
+    if base.endswith("/v1"):
+        base = base[: -len("/v1")] + "/v1beta"
+    if "/v1beta" not in base:
+        base = base + "/v1beta"
+    return base
+
+
+def _gemini_url(profile) -> str:
+    return f"{_gemini_base(profile)}/models/{urllib.parse.quote(profile.name or '', safe='/')}:generateContent"
+
+
+# ══════════════════════════════════════════════════════════════
+#  调用实现
+# ══════════════════════════════════════════════════════════════
+
+async def _gemini_native_call(profile, video_path: str, question: str,
+                              default_prompt: str) -> tuple[str, int | None]:
+    """Gemini 原生 generateContent（inline_data 视频）。返回 (文本, promptTokenCount)。"""
     import httpx
     size_mb = os.path.getsize(video_path) / (1024 * 1024)
     if size_mb > NATIVE_MAX_MB:
@@ -198,21 +338,7 @@ async def analyze_gemini_native(profile: "ModelProfile", video_path: str,
             f"视频 {size_mb:.1f}MB 超过 Gemini 内联上限 {NATIVE_MAX_MB}MB，已改用帧模式"
         )
     b64 = await asyncio.to_thread(_encode_media_file, video_path)
-
-    base = (profile.api_base or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
-    # 归一化成 Gemini 原生路径：
-    #   .../v1beta/openai  → .../v1beta        （OpenAI 兼容端点）
-    #   .../v1             → .../v1beta        （OpenAI 风格的 base，中转常见）
-    #   .../v1beta         → 原样
-    #   其它               → 追加 /v1beta
-    if base.endswith("/openai"):
-        base = base[: -len("/openai")]
-    if base.endswith("/v1"):
-        base = base[: -len("/v1")] + "/v1beta"
-    if "/v1beta" not in base:
-        base = base + "/v1beta"
-    url = f"{base}/models/{profile.name}:generateContent"
-
+    url = _gemini_url(profile)
     payload = {
         "contents": [{
             "role": "user",
@@ -222,24 +348,185 @@ async def analyze_gemini_native(profile: "ModelProfile", video_path: str,
             ],
         }],
     }
-    headers = {"x-goog-api-key": profile.api_key,
-               "Content-Type": "application/json"}
+    headers = {"x-goog-api-key": profile.api_key, "Content-Type": "application/json"}
     headers.update(profile.extra_headers or {})
 
-    async with httpx.AsyncClient(timeout=300) as c:
-        r = await c.post(url, json={**payload, **(profile.extra_body or {})}, headers=headers)
+    async def _post():
+        async with httpx.AsyncClient(timeout=300) as c:
+            return await c.post(url, json={**payload, **(profile.extra_body or {})},
+                                headers=headers)
+
+    r = await _with_retry(_post)
     if r.status_code != 200:
-        raise RuntimeError(f"Gemini 原生调用失败 HTTP {r.status_code}: {r.text[:200]}")
+        raise NativeCallError(
+            f"Gemini 原生调用失败 HTTP {r.status_code}: {r.text[:200]}", r.status_code)
     d = r.json()
     try:
         parts = d["candidates"][0]["content"]["parts"]
-        return "".join(p.get("text", "") for p in parts) or "(无回复)"
+        text = "".join(p.get("text", "") for p in parts) or "(无回复)"
     except Exception:
         raise RuntimeError(f"Gemini 返回格式异常: {str(d)[:200]}")
+    tokens = None
+    try:
+        tokens = (d.get("usageMetadata") or {}).get("promptTokenCount")
+    except Exception:
+        tokens = None
+    return text, tokens
+
+
+async def analyze_gemini_native(profile: "ModelProfile", video_path: str,
+                                 question: str, default_prompt: str) -> str:
+    """Gemini 原生 generateContent（inline_data 传视频）——兼容入口，只返回文本。"""
+    text, _tokens = await _gemini_native_call(profile, video_path, question, default_prompt)
+    return text
+
+
+async def _openai_native_call(profile, video_path: str, question: str,
+                              default_prompt: str, video_url: str | None
+                              ) -> tuple[str, int | None]:
+    """OpenAI 兼容 video_url 调用。返回 (文本, prompt_tokens)。"""
+    if video_url:
+        url = video_url
+    else:
+        size_mb = os.path.getsize(video_path) / (1024 * 1024)
+        if size_mb > NATIVE_MAX_MB:
+            raise RuntimeError(
+                f"视频 {size_mb:.1f}MB 超过原生模式上限 {NATIVE_MAX_MB}MB（base64 后约 ×1.33），已改用帧模式"
+            )
+        b64 = await asyncio.to_thread(_encode_media_file, video_path)
+        url = f"data:video/mp4;base64,{b64}"
+    content = [
+        {"type": "video_url", "video_url": {"url": url}},
+        {"type": "text", "text": default_prompt + "\n\n" + question},
+    ]
+
+    async def _call():
+        async with AsyncOpenAI(api_key=profile.api_key, base_url=profile.api_base) as client:
+            return await client.chat.completions.create(
+                model=profile.name,
+                messages=[{"role": "user", "content": content}],
+                timeout=300, max_tokens=int(getattr(profile, "max_tokens", 4096) or 4096),
+                extra_headers=profile.extra_headers or None,
+                extra_body=profile.extra_body or None,
+            )
+
+    resp = await _with_retry(_call)
+    text = resp.choices[0].message.content or "(无回复)"
+    tokens = None
+    try:
+        usage = getattr(resp, "usage", None)
+        tokens = getattr(usage, "prompt_tokens", None) if usage is not None else None
+    except Exception:
+        tokens = None
+    return text, tokens
+
+
+async def analyze_native(profile: ModelProfile, video_path: str,
+                          question: str, default_prompt: str,
+                          video_url: str | None = None,
+                          duration: float = 0) -> str:
+    """原生视频分析。
+
+    video_url 给定时直接用该公网链接（模型自行拉流，不受本地体积限制）；
+    否则把本地文件 base64 内联（受 NATIVE_MAX_MB 限制）。
+
+    Gemini：
+      - 官方端点（generativelanguage.googleapis.com）→ 原生 generateContent
+        （官方 OpenAI 兼容层没有 video_url）。
+      - 第三方中转 → **自动适配**：先试 OpenAI 兼容 video_url（实测很多中转支持），
+        失败或「假成功」→ 再试原生 generateContent；成功路径按 (base, model) 记住。
+    每条路径都做 prompt_tokens 假成功校验（防中转静默丢视频）。
+    """
+    # ⚠️ 硬约束：配置为 frames 的模型组**绝不能**走原生视频调用。
+    if profile.mode != "native":
+        raise RuntimeError(
+            f"模型组「{profile.label or profile.name}」配置的是 {profile.mode} 模式，"
+            f"不允许走原生视频调用（应走拼图帧模式）"
+        )
+    looks_gemini = _looks_gemini(profile)
+    if looks_gemini and _is_official_gemini(profile):
+        text, tokens = await _gemini_native_call(profile, video_path, question, default_prompt)
+        _check_video_tokens(tokens, duration)
+        return text
+
+    kinds = ["openai"]
+    if looks_gemini:
+        kinds.append("gemini")
+    hint = _NATIVE_PATH_HINT.get(_profile_key(profile))
+    if hint in kinds:
+        kinds.remove(hint)
+        kinds.insert(0, hint)
+
+    last_err: Exception | None = None
+    for kind in kinds:
+        try:
+            if kind == "openai":
+                text, tokens = await _openai_native_call(
+                    profile, video_path, question, default_prompt, video_url)
+            else:
+                text, tokens = await _gemini_native_call(
+                    profile, video_path, question, default_prompt)
+            _check_video_tokens(tokens, duration)
+            _remember_native_path(profile, kind)
+            return text
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+    raise last_err if last_err else RuntimeError("native 调用失败")
+
+
+async def _gemini_audio_call(profile: ModelProfile, audio_path: str,
+                             question: str, default_prompt: str) -> tuple[str, int | None]:
+    """Gemini 原生音频：generateContent + inline_data（audio/*）。返回 (文本, promptTokenCount)。"""
+    import httpx
+    b64 = await asyncio.to_thread(_encode_media_file, audio_path)
+    url = _gemini_url(profile)
+    payload = {
+        "contents": [{
+            "role": "user",
+            "parts": [
+                {"inline_data": {"mime_type": audio_mime(audio_path), "data": b64}},
+                {"text": f"{default_prompt}\n\n{question}"},
+            ],
+        }],
+    }
+    headers = {"x-goog-api-key": profile.api_key, "Content-Type": "application/json"}
+    headers.update(profile.extra_headers or {})
+
+    async def _post():
+        async with httpx.AsyncClient(timeout=300) as c:
+            return await c.post(url, json={**payload, **(profile.extra_body or {})},
+                                headers=headers)
+
+    r = await _with_retry(_post)
+    if r.status_code != 200:
+        raise NativeCallError(
+            f"Gemini 音频调用失败 HTTP {r.status_code}: {r.text[:200]}", r.status_code)
+    d = r.json()
+    try:
+        parts = d["candidates"][0]["content"]["parts"]
+        text = "".join(p.get("text", "") for p in parts) or "(无回复)"
+    except Exception:
+        raise RuntimeError(f"Gemini 返回格式异常: {str(d)[:200]}")
+    tokens = None
+    try:
+        tokens = (d.get("usageMetadata") or {}).get("promptTokenCount")
+    except Exception:
+        tokens = None
+    return text, tokens
+
+
+async def _analyze_gemini_audio(profile: ModelProfile, audio_path: str,
+                                 question: str, default_prompt: str) -> str:
+    """Gemini 原生音频（兼容入口，只返回文本）。"""
+    text, _tokens = await _gemini_audio_call(profile, audio_path, question, default_prompt)
+    return text
 
 
 async def analyze_audio_native(profile: ModelProfile, audio_path: str,
-                                question: str, default_prompt: str) -> str:
+                                question: str, default_prompt: str,
+                                duration: float = 0) -> str:
     """原生音频分析（模型真的"听"音频）。
 
     - Gemini 系：走原生 generateContent + inline_data（audio/*），
@@ -259,65 +546,39 @@ async def analyze_audio_native(profile: ModelProfile, audio_path: str,
         raise RuntimeError(
             f"音频 {size_mb:.1f}MB 超过原生模式上限 {AUDIO_MAX_MB}MB（base64 后约 ×1.33）"
         )
-    base = (profile.api_base or "").lower()
-    name_l = (profile.name or "").lower()
-    looks_gemini = ("generativelanguage" in base) or ("gemini" in name_l)
-    if looks_gemini:
-        return await _analyze_gemini_audio(profile, audio_path, question, default_prompt)
+    if _looks_gemini(profile):
+        text, tokens = await _gemini_audio_call(profile, audio_path, question, default_prompt)
+        _check_audio_tokens(tokens, duration)
+        return text
 
     b64 = await asyncio.to_thread(_encode_media_file, audio_path)
-    async with AsyncOpenAI(api_key=profile.api_key, base_url=profile.api_base) as client:
-        resp = await client.chat.completions.create(
-            model=profile.name,
-            messages=[{
-                "role": "user",
-                "content": [
-                    {"type": "input_audio",
-                     "input_audio": {"data": b64, "format": audio_format(audio_path)}},
-                    {"type": "text", "text": default_prompt + "\n\n" + question},
-                ],
-            }],
-            timeout=300, max_tokens=4096,
-            extra_headers=profile.extra_headers or None,
-            extra_body=profile.extra_body or None,
-        )
-    return resp.choices[0].message.content or "(无回复)"
+    content = [
+        {"type": "input_audio",
+         "input_audio": {"data": b64, "format": audio_format(audio_path)}},
+        {"type": "text", "text": default_prompt + "\n\n" + question},
+    ]
 
+    async def _call():
+        async with AsyncOpenAI(api_key=profile.api_key, base_url=profile.api_base) as client:
+            return await client.chat.completions.create(
+                model=profile.name,
+                messages=[{"role": "user", "content": content}],
+                timeout=300, max_tokens=int(getattr(profile, "max_tokens", 4096) or 4096),
+                extra_headers=profile.extra_headers or None,
+                extra_body=profile.extra_body or None,
+            )
 
-async def _analyze_gemini_audio(profile: ModelProfile, audio_path: str,
-                                 question: str, default_prompt: str) -> str:
-    """Gemini 原生音频：generateContent + inline_data（audio/*）。"""
-    import httpx
-    b64 = await asyncio.to_thread(_encode_media_file, audio_path)
-    base = (profile.api_base or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
-    if base.endswith("/openai"):
-        base = base[: -len("/openai")]
-    if base.endswith("/v1"):
-        base = base[: -len("/v1")] + "/v1beta"
-    if "/v1beta" not in base:
-        base = base + "/v1beta"
-    url = f"{base}/models/{profile.name}:generateContent"
-    payload = {
-        "contents": [{
-            "role": "user",
-            "parts": [
-                {"inline_data": {"mime_type": audio_mime(audio_path), "data": b64}},
-                {"text": f"{default_prompt}\n\n{question}"},
-            ],
-        }],
-    }
-    headers = {"x-goog-api-key": profile.api_key, "Content-Type": "application/json"}
-    headers.update(profile.extra_headers or {})
-    async with httpx.AsyncClient(timeout=300) as c:
-        r = await c.post(url, json={**payload, **(profile.extra_body or {})}, headers=headers)
-    if r.status_code != 200:
-        raise RuntimeError(f"Gemini 音频调用失败 HTTP {r.status_code}: {r.text[:200]}")
-    d = r.json()
+    resp = await _with_retry(_call)
+    text = resp.choices[0].message.content or "(无回复)"
     try:
-        parts = d["candidates"][0]["content"]["parts"]
-        return "".join(p.get("text", "") for p in parts) or "(无回复)"
+        usage = getattr(resp, "usage", None)
+        _check_audio_tokens(getattr(usage, "prompt_tokens", None) if usage is not None else None,
+                            duration)
+    except NativeCallError:
+        raise
     except Exception:
-        raise RuntimeError(f"Gemini 返回格式异常: {str(d)[:200]}")
+        pass
+    return text
 
 
 async def analyze_frames(profile: ModelProfile, grids: list[str],
@@ -328,82 +589,16 @@ async def analyze_frames(profile: ModelProfile, grids: list[str],
         content.append({"type": "image_url", "image_url": {"url": b, "detail": "high"}})
     tail = (default_prompt + "\n\n" + question) if default_prompt else question
     content.append({"type": "text", "text": tail})
-    async with AsyncOpenAI(api_key=profile.api_key, base_url=profile.api_base) as client:
-        resp = await client.chat.completions.create(
-            model=profile.name,
-            messages=[{"role": "user", "content": content}],
-            timeout=180, max_tokens=4096,
-            extra_headers=profile.extra_headers or None,
-            extra_body=profile.extra_body or None,
-        )
-    return resp.choices[0].message.content or "(无回复)"
 
-
-async def analyze_native(profile: ModelProfile, video_path: str,
-                          question: str, default_prompt: str,
-                          video_url: str | None = None) -> str:
-    """原生视频分析。
-
-    video_url 给定时直接用该公网链接（模型自行拉流，不受本地体积限制）；
-    否则把本地文件 base64 内联（受 NATIVE_MAX_MB 限制）。
-    """
-    # ⚠️ 硬约束：配置为 frames 的模型组**绝不能**走原生视频调用。
-    #    这类模型可能根本不支持 video_url（只吃 image_url），传了会失败或行为异常。
-    #    这里做防御性拦截 —— 即使将来某处调用点写错，也会立刻暴露而不是静默走错。
-    if profile.mode != "native":
-        raise RuntimeError(
-            f"模型组「{profile.label or profile.name}」配置的是 {profile.mode} 模式，"
-            f"不允许走原生视频调用（应走拼图帧模式）"
-        )
-    base = (profile.api_base or "").lower()
-    name_l = (profile.name or "").lower()
-    # ── Gemini 特判 ───────────────────────────────────────────────
-    # Gemini 官方支持的视频输入只有四种：Files API（上传）、Cloud Storage、
-    # 内嵌数据（base64，<100MB）、**YouTube 网址**。
-    # 官方列表里**没有「任意公开 HTTPS 视频链接」**这个选项 —— 给它 B站直链
-    # 之类的 URL 它不认；而它的 OpenAI 兼容层更是连 video_url 字段都没有，
-    # 传了会被**静默忽略**（表现为模型回答"我没看到视频"，属假成功，最坑）。
-    #
-    # 所以 Gemini 只走「上传」：官方端点 → 原生 generateContent + inline_data
-    #（内联上传）；第三方中转 → 明确失败，交给上层降级到帧模式，绝不假成功。
-    looks_gemini = ("generativelanguage" in base) or ("gemini" in name_l)
-    if looks_gemini:
-        # Gemini **只走「上传」路径，绝不把公网链接发过去**：
-        # Gemini 官方支持的视频输入只有 Files API(上传) / Cloud Storage /
-        #   base64 内联(<100MB) / YouTube 网址 —— **没有「任意公网视频链接」**；
-        # 而它的 OpenAI 兼容层连 video_url 字段都没有，传了会被**静默忽略**
-        #   （模型照常返回、却说"没看到视频"，属假成功，最难排查）。
-        #
-        # 两条子路径：
-        #   1) 官方端点 → 直接调原生 API
-        #   2) 第三方中转 → **也先试原生格式**（不少中转会把
-        #      /v1beta/models/…:generateContent 转发给官方）；
-        #      路径不存在/不支持会抛错 → 由上层降级到帧模式（拼图）。
-        #      无论哪种，都不会出现"传了链接却静默忽略"的假成功。
-        return await analyze_gemini_native(profile, video_path, question,
-                                           default_prompt)
-    if video_url:
-        url = video_url
-    else:
-        size_mb = os.path.getsize(video_path) / (1024 * 1024)
-        if size_mb > NATIVE_MAX_MB:
-            raise RuntimeError(
-                f"视频 {size_mb:.1f}MB 超过原生模式上限 {NATIVE_MAX_MB}MB（base64 后约 ×1.33），已改用帧模式"
+    async def _call():
+        async with AsyncOpenAI(api_key=profile.api_key, base_url=profile.api_base) as client:
+            return await client.chat.completions.create(
+                model=profile.name,
+                messages=[{"role": "user", "content": content}],
+                timeout=180, max_tokens=int(getattr(profile, "max_tokens", 4096) or 4096),
+                extra_headers=profile.extra_headers or None,
+                extra_body=profile.extra_body or None,
             )
-        b64 = await asyncio.to_thread(_encode_media_file, video_path)
-        url = f"data:video/mp4;base64,{b64}"
-    async with AsyncOpenAI(api_key=profile.api_key, base_url=profile.api_base) as client:
-        resp = await client.chat.completions.create(
-            model=profile.name,
-            messages=[{
-                "role": "user",
-                "content": [
-                    {"type": "video_url", "video_url": {"url": url}},
-                    {"type": "text", "text": default_prompt + "\n\n" + question},
-                ],
-            }],
-            timeout=300, max_tokens=4096,
-            extra_headers=profile.extra_headers or None,
-            extra_body=profile.extra_body or None,
-        )
+
+    resp = await _with_retry(_call)
     return resp.choices[0].message.content or "(无回复)"

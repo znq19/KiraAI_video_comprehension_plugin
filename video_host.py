@@ -4,16 +4,19 @@
 为什么需要：部分模型（如智谱 GLM）的 video_url 只接受**公网可访问的 URL**，
 不接受 base64 data URI。这里把本地文件上传到 filehost2 / 0x0.st 类服务换取 URL。
 
-支持站点（协议相同，都是 multipart/form-data POST，字段名 file，返回纯文本 URL）：
-  - x0.at      （默认，filehost2，单文件上限 1024MiB，保留 3~100 天）
-  - 0x0.st     （同源实现）
-  - 任何自建 filehost2 实例
+支持站点：
+  - litterbox（默认，catbox 临时存储，24h，单文件 1GB）
+  - 任何自建 filehost2 / catbox 实例（可配 upload_hosts）
+
+v1.20.0：x0.at 实测直连/代理全部失败（ConnectTimeout / RemoteProtocolError），
+已从默认 hosts 移除（代码仍兼容自定义 filehost2 主机）；新增失败熔断与连接超时收紧。
 
 响应校验：必须是单行 http(s) URL；否则视为失败（服务端出错时会返回提示文本）。
 """
 from __future__ import annotations
 
 import re
+import time
 from pathlib import Path
 
 import httpx
@@ -21,8 +24,33 @@ import httpx
 URL_RE = re.compile(r"^https?://\S+$")
 
 DEFAULT_HOST = "https://litterbox.catbox.moe"
-# 默认上传源顺序：litterbox（临时 24h，上传端国内可达性好）→ x0.at（filehost2，兜底）
-DEFAULT_HOSTS = ["https://litterbox.catbox.moe", "https://x0.at"]
+# 默认上传源：只留 litterbox（实测可用，~2.5MB/s）。
+# x0.at 实测直连 ConnectTimeout / 代理 RemoteProtocolError，已移出默认（可自行配回）。
+DEFAULT_HOSTS = ["https://litterbox.catbox.moe"]
+
+# 失败熔断：某 host 连续失败后，一段时间内不再尝试（避免每次分析都白等）
+CIRCUIT_BREAK_SEC = 600.0
+_CIRCUIT: dict = {}          # host -> 解封时间戳
+CONNECT_TIMEOUT = 6.0        # 连接超时（原 20s）
+MAX_UPLOAD_SEC = 60.0        # 单 host 上传总时限上限（原 300s）
+
+
+def _circuit_blocked(host: str) -> bool:
+    until = _CIRCUIT.get(host)
+    if not until:
+        return False
+    if time.time() >= until:
+        _CIRCUIT.pop(host, None)
+        return False
+    return True
+
+
+def _circuit_trip(host: str) -> None:
+    _CIRCUIT[host] = time.time() + CIRCUIT_BREAK_SEC
+
+
+def _circuit_ok(host: str) -> None:
+    _CIRCUIT.pop(host, None)
 
 MIME_BY_EXT = {
     ".mp4": "video/mp4",
@@ -101,7 +129,8 @@ async def upload_file(path: str, host: str = DEFAULT_HOST, *,
         url = host + "/user/api.php"
         field, form = "fileToUpload", {"reqtype": "fileupload"}
 
-    tmo = httpx.Timeout(connect=20.0, read=timeout, write=timeout, pool=20.0)
+    timeout = min(float(timeout or MAX_UPLOAD_SEC), MAX_UPLOAD_SEC)
+    tmo = httpx.Timeout(connect=CONNECT_TIMEOUT, read=timeout, write=timeout, pool=CONNECT_TIMEOUT)
     headers = {"User-Agent": UA}
 
     async def _post(use_env_proxy: bool):
@@ -141,11 +170,17 @@ async def upload_to_any(path: str, hosts, **kwargs) -> tuple:
     hosts = [_normalize_host(h) for h in (hosts or []) if str(h).strip()] or list(DEFAULT_HOSTS)
     errs = []
     for h in hosts:
+        if _circuit_blocked(h):
+            errs.append(f"{h}: 熔断中（{CIRCUIT_BREAK_SEC:.0f}s 内不再尝试）")
+            continue
         try:
             url = await upload_file(path, h, **kwargs)
+            _circuit_ok(h)
             return url, h
         except UploadError as e:
             errs.append(f"{h}: {e}")
+            _circuit_trip(h)
         except Exception as e:
             errs.append(f"{h}: {type(e).__name__}: {e}")
+            _circuit_trip(h)
     raise UploadError("全部上传源失败 → " + " | ".join(errs))

@@ -41,6 +41,7 @@ from core.utils.path_utils import get_data_path
 from process_utils import stop_process
 from video_processor import (process_video, compress_video, clip_video, download_video,
                              extract_audio, detect_speech_ranges, merge_ranges, slice_audio,
+                             slice_audio_precise,
                              get_video_info_async, probe_audio, compress_audio, clip_audio,
                              concat_audio, normalize_segments)
 from asr import (transcribe as asr_transcribe, build_timeline_doc, ASRError,
@@ -48,9 +49,10 @@ from asr import (transcribe as asr_transcribe, build_timeline_doc, ASRError,
 from video_host import upload_to_any, UploadError, DEFAULT_HOSTS as DEFAULT_UPLOAD_HOSTS
 from llm_proxy import (ModelProfile, select_model, build_meta, build_audio_meta,
                        analyze_frames, analyze_native, analyze_audio_native,
-                       NATIVE_MAX_MB, AUDIO_MAX_MB, _as_dict)
+                       AUDIO_MAX_MB, _as_dict)
 from bili_dl import (search_bili, get_bili_info, get_ai_summary, download_bili_video,
-                     extract_bvid, get_bilibili_subtitle, get_bili_direct_url)
+                     extract_bvid, get_bilibili_subtitle, get_bili_direct_url,
+                     download_bili_audio)
 
 # B站「锦上添花」查询（标题 / 时长提示）的超时：慢网下不能拖住整个分析流程
 BILI_INFO_QUICK_TIMEOUT = 8.0
@@ -167,6 +169,7 @@ class VideoSession:
         "analysis", "analysis_model", "analysis_mode",
         "history", "last_interact", "bili_ai_summary",
         "host_url", "transcript_doc", "model_tag",
+        "bvid", "cid", "transcript_ref",
     )
     def __init__(self, session_id, sid, source, source_url):
         self.session_id = session_id
@@ -191,6 +194,9 @@ class VideoSession:
         self.host_url = ""          # 上传到文件中转后的公开直链（若有）
         self.transcript_doc = ""    # 语音转写时间轴文档（若有）
         self.model_tag = ""         # 该会话首次分析用的模型组（追问默认沿用，避免"换模型"）
+        self.bvid = ""              # B站来源的 BV 号（懒抽帧重建 / 转写复用）
+        self.cid = 0                # B站 cid
+        self.transcript_ref = ""    # 首次转写用的文件路径（时间段分析复用，避免重复 ASR）
 
     def is_stale(self, ttl: int) -> bool:
         return time.time() - self.last_interact > ttl * 60
@@ -300,6 +306,8 @@ class VideoComprehensionPlugin(BasePlugin):
         self.allowed_adapters = basic.get("allowed_adapters", [])
         self.max_session_per_user = int(basic.get("max_session_per_user", 5))
         self.auto_cache_video = bool(basic.get("auto_cache_video", True))
+        # native 模式懒抽帧：首次分析不抽帧（降级/追问时按需补，省 7~19s）
+        self.native_lazy_frames = bool(basic.get("native_lazy_frames", True))
 
         # 双缓存
         cs = cfg.get("section_cache", {}) or {}
@@ -325,6 +333,10 @@ class VideoComprehensionPlugin(BasePlugin):
         self.scene_threshold = float(fs.get("scene_threshold", 0.3))
         self.cell_width = int(fs.get("frame_width", 320))
         self.cell_ratio = fs.get("frame_ratio", "16:9")
+        # 真·场景变化检测（ffmpeg scene score；关掉则只剩 I 帧+均匀）
+        self.scene_detect = bool(fs.get("scene_detect", True))
+        # 抽帧前是否先压 720p（默认关：拼图单元只有 320px 宽，压缩零收益还降画质）
+        self.compress_before_frames = bool(fs.get("compress_before_frames", False))
 
         lm = cfg.get("section_limits", {}) or {}
         self.max_file_mb = int(lm.get("max_file_size_mb", 200))
@@ -363,6 +375,11 @@ class VideoComprehensionPlugin(BasePlugin):
         self.search_desc_max_chars = int(bs.get("search_desc_max_chars", 100))
         self.bili_download_quality = bs.get("bili_download_quality", "low")
         self.bili_compress_quality = bs.get("bili_compress_quality", "original")
+        # Range 分片并发下载（1=关闭；实测 12 片：15MB 16s → 1.8s）
+        try:
+            self.bili_download_parallel_parts = max(1, min(32, int(bs.get("bili_download_parallel_parts", 12) or 1)))
+        except (TypeError, ValueError):
+            self.bili_download_parallel_parts = 12
 
         ss = cfg.get("section_session", {}) or {}
         self.session_ttl = int(ss.get("session_ttl_minutes", 30))
@@ -415,8 +432,22 @@ class VideoComprehensionPlugin(BasePlugin):
         self.audio_max_blocks = int(au.get("audio_max_blocks", 80) or 80)
         self.audio_concurrency = max(1, min(32, int(au.get("audio_concurrency", 10) or 10)))
         self.audio_silence_db = float(au.get("audio_silence_db", -35) or -35)
+        # 长音频分段并发转写（默认开；audio_chunk_sec=0 关闭）
+        self.audio_chunk_parallel = bool(au.get("audio_chunk_parallel", True))
+        try:
+            self.audio_chunk_sec = max(0, int(au.get("audio_chunk_sec", 60) or 0))
+        except (TypeError, ValueError):
+            self.audio_chunk_sec = 60
         self.upload_max_mb = int(us.get("upload_max_mb", 200))
-        self.upload_compress_over_mb = int(us.get("upload_compress_over_mb", 20))
+        # native 内联（base64）上限 MB：≤该值优先 base64（最快），超过才走直链/上传/压缩。
+        # 兼容旧配置：没填新键时沿用旧的 upload_compress_over_mb（旧「超过才压缩」阈值）
+        try:
+            raw_b64 = us.get("native_base64_max_mb")
+            if raw_b64 is None:
+                raw_b64 = us.get("upload_compress_over_mb", 20)
+            self.native_base64_max_mb = max(1, int(raw_b64 or 20))
+        except (TypeError, ValueError):
+            self.native_base64_max_mb = 20
         self.upload_timeout = int(us.get("upload_timeout_sec", 300))
         self.upload_keep_name = bool(us.get("upload_keep_name", True))
         self.upload_use_proxy = bool(us.get("upload_use_proxy", False))
@@ -2608,18 +2639,122 @@ class VideoComprehensionPlugin(BasePlugin):
                     len(blocks), sum(1 for x in results if x))
         return [x for x in results if x]
 
+    def _bili_transcript_key(self, bvid: str, cid: int) -> str:
+        """B站转写缓存键：按 bvid+cid（跨清晰度/文件格式稳定，可被预取复用）。"""
+        return hashlib.md5(f"bili:{bvid}:{cid}".encode("utf-8")).hexdigest()[:16]
+
+    def _transcript_key_for(self, video_path: str, bvid: str = "", cid: int = 0) -> str:
+        if bvid and cid:
+            return self._bili_transcript_key(bvid, cid)
+        return self._transcript_key(video_path)
+
+    @staticmethod
+    def _chunk_cut_points(speech_ranges, total: float, n: int) -> list:
+        """在静音段中点附近选切点（±8s 内最近者），否则按等分。"""
+        silences = []
+        cursor = 0.0
+        for r in (speech_ranges or []):
+            try:
+                s, e = float(r[0]), float(r[1])
+            except Exception:
+                continue
+            if s > cursor + 0.05:
+                silences.append((cursor, s))
+            cursor = max(cursor, e)
+        if total > cursor + 0.05:
+            silences.append((cursor, total))
+        cuts = []
+        for k in range(1, max(2, int(n))):
+            target = total * k / n
+            best = None
+            for s, e in silences:
+                mid = (s + e) / 2.0
+                if abs(mid - target) <= 8 and (best is None or abs(mid - target) < abs(best - target)):
+                    best = mid
+            cuts.append(float(best if best is not None else target))
+        out = []
+        last = 0.0
+        for c in cuts:
+            c = max(c, last + 1.0)
+            if c < total - 0.5:
+                out.append(round(c, 3))
+                last = c
+        return out
+
+    async def _transcribe_chunked(self, wav: str, total: float, speech_ranges, work: str):
+        """长音频分段并发转写：按静音切点切块 → 并发 ASR → 时间戳加偏移合并。
+
+        任一块失败返回 None（调用方回退整段单次识别，保证不丢结果）。
+        """
+        try:
+            sec = float(self.audio_chunk_sec or 0)
+        except (TypeError, ValueError):
+            sec = 60.0
+        n = max(2, min(int(self.audio_concurrency or 1),
+                       int(math.ceil(total / max(15.0, sec)))))
+        cuts = self._chunk_cut_points(speech_ranges, total, n)
+        bounds = []
+        prev = 0.0
+        for c in cuts:
+            bounds.append((prev, c))
+            prev = c
+        bounds.append((prev, total))
+        sem = asyncio.Semaphore(max(1, int(self.audio_concurrency or 1)))
+
+        async def _one(i: int, s: float, e: float):
+            async with sem:
+                p = os.path.join(work, f"chk_{i:02d}.wav")
+                await slice_audio_precise(wav, p, s, e)
+                r = await asr_transcribe(p, self.audio_base_url, self.audio_api_key,
+                                         self.audio_model, timeout=self.audio_timeout,
+                                         language=self.audio_language,
+                                         use_proxy=self.audio_use_proxy,
+                                         extra_headers=self.audio_extra_headers,
+                                         extra_body=self.audio_extra_body)
+                segs = r.get("segments") or []
+                if segs:
+                    out = []
+                    for g in segs:
+                        try:
+                            st = s + float(g.get("start") or 0)
+                            en = s + float(g.get("end") or 0)
+                        except (TypeError, ValueError):
+                            continue
+                        tx = str(g.get("text") or "").strip()
+                        if tx:
+                            out.append({"start": round(st, 3), "end": round(en, 3), "text": tx})
+                    return out
+                txt = (r.get("text") or "").strip()
+                return [{"start": round(s, 3), "end": round(e, 3), "text": txt}] if txt else []
+
+        try:
+            parts = await asyncio.gather(*[_one(i, s, e) for i, (s, e) in enumerate(bounds)])
+        except asyncio.CancelledError:
+            raise
+        except Exception as ex:
+            logger.info("[VC] 分段转写失败，回退整段识别: %s", ex)
+            return None
+        segs = [x for part in parts for x in part]
+        segs.sort(key=lambda x: float(x.get("start") or 0))
+        logger.info("[VC] 分段转写完成：%d 块并发 → %d 段", len(bounds), len(segs))
+        return segs
+
     async def _build_transcript(self, video_path: str, bvid: str = "", cid: int = 0,
-                                skip_asr: bool = False) -> dict:
+                                skip_asr: bool = False, cache_key: str = "",
+                                try_subtitle: bool = True) -> dict:
         """完整转写流程。
 
         ① B 站视频优先用**官方字幕**（精确时间轴、免费、不用抽音轨）
-        ② 没有字幕再走 ASR：抽音轨 → 静音分析 → 转写 → (必要时切块补轴)
+        ② 没有字幕再走 ASR：抽音轨 → 静音分析 → 转写（长音频分段并发）→ (必要时切块补轴)
         """
-        want_sub = bool(self.bili_use_subtitle and bvid and cid)
+        want_sub = bool(try_subtitle and self.bili_use_subtitle and bvid and cid)
         if not self.audio_enabled or (not want_sub and not self._asr_ready()):
             return {}
-        key = self._transcript_key(video_path)
-        cached = self._load_video_transcript(video_path, key)
+        key = cache_key or self._transcript_key_for(video_path, bvid, cid)
+        if bvid and cid:
+            cached = self._load_transcript(key)
+        else:
+            cached = self._load_video_transcript(video_path, key)
         if cached:
             return cached
         t0 = time.time()
@@ -2652,6 +2787,8 @@ class VideoComprehensionPlugin(BasePlugin):
             return {}
         if not self._asr_ready():
             return {}
+        if not video_path or not os.path.isfile(video_path):
+            return {}
         work = os.path.join(self.other_cache_dir, f".asr_{key}")
         os.makedirs(work, exist_ok=True)
         try:
@@ -2661,21 +2798,36 @@ class VideoComprehensionPlugin(BasePlugin):
             if self.audio_max_sec > 0 and total > self.audio_max_sec:
                 logger.info("[VC] 音频 %.0fs 超过转写上限 %.0fs，跳过", total, self.audio_max_sec)
                 return {}
-            result = await asr_transcribe(wav, self.audio_base_url, self.audio_api_key,
-                                          self.audio_model, timeout=self.audio_timeout,
-                                          language=self.audio_language,
-                                          use_proxy=self.audio_use_proxy,
-                                          extra_headers=self.audio_extra_headers,
-                                          extra_body=self.audio_extra_body)
-            segs = result.get("segments") or []
-            native = bool(segs)
-            if segs:
-                # 兜底校正：有些服务给毫秒却用秒的字段名
-                segs = normalize_segments_by_duration(segs, total)
-            if not segs and (result.get("text") or "").strip() and speech:
-                segs = await self._segment_transcribe(wav, speech, work)
-            if result.get("silent") and not segs:
-                logger.info("[VC] 音频识别完成：这段 %.1fs 音频里没有可转写的语音", total)
+
+            segs = []
+            native = False
+            source = ""
+            # 长音频：分段并发（默认开）——6 分钟音频 33s → ~8s
+            chunked = None
+            if self.audio_chunk_parallel and self.audio_chunk_sec > 0 \
+                    and total >= max(30.0, float(self.audio_chunk_sec) * 2):
+                chunked = await self._transcribe_chunked(wav, total, speech, work)
+            if chunked:
+                segs = normalize_segments_by_duration(chunked, total)
+                native = True
+                source = "chunked"
+            else:
+                result = await asr_transcribe(wav, self.audio_base_url, self.audio_api_key,
+                                              self.audio_model, timeout=self.audio_timeout,
+                                              language=self.audio_language,
+                                              use_proxy=self.audio_use_proxy,
+                                              extra_headers=self.audio_extra_headers,
+                                              extra_body=self.audio_extra_body)
+                segs = result.get("segments") or []
+                native = bool(segs)
+                source = result.get("source", "")
+                if segs:
+                    # 兜底校正：有些服务给毫秒却用秒的字段名
+                    segs = normalize_segments_by_duration(segs, total)
+                if not segs and (result.get("text") or "").strip() and speech:
+                    segs = await self._segment_transcribe(wav, speech, work)
+                if result.get("silent") and not segs:
+                    logger.info("[VC] 音频识别完成：这段 %.1fs 音频里没有可转写的语音", total)
             # 即使没有语音，也把「有声但无人声」的片段标出来（L2）
             doc = build_timeline_doc(segs, speech, total)
             data = {
@@ -2683,7 +2835,7 @@ class VideoComprehensionPlugin(BasePlugin):
                 "speech": [[round(s, 3), round(e, 3)] for s, e in speech],
                 "total": round(total, 3),
                 "native_axis": native,
-                "asr_source": result.get("source", ""),
+                "asr_source": source,
                 "elapsed": round(time.time() - t0, 2),
             }
             self._save_transcript(key, data)
@@ -2702,22 +2854,24 @@ class VideoComprehensionPlugin(BasePlugin):
         return {}
 
     def _start_transcript_task(self, video_path: str, bvid: str = "", cid: int = 0,
-                               skip_asr: bool = False) -> Optional[asyncio.Task]:
+                               skip_asr: bool = False, try_subtitle: bool = True) -> Optional[asyncio.Task]:
         """返回新建或进行中的转写任务；无需转写/已有持久缓存时返回 None。"""
-        want_sub = bool(self.bili_use_subtitle and bvid and cid)
+        want_sub = bool(try_subtitle and self.bili_use_subtitle and bvid and cid)
         if not self.audio_enabled or (not want_sub and not self._asr_ready()):
             return None
         if skip_asr and not want_sub:
             return None
         if not video_path or not os.path.isfile(video_path):
             return None
-        key = self._transcript_key(video_path)
+        key = self._transcript_key_for(video_path, bvid, cid)
         if key in self._asr_tasks and not self._asr_tasks[key].done():
             return self._asr_tasks[key]
-        if self._load_video_transcript(video_path, key):
+        if (self._load_transcript(key) if (bvid and cid)
+                else self._load_video_transcript(video_path, key)):
             return None
-        task = asyncio.create_task(self._build_transcript(video_path, bvid=bvid, cid=cid,
-                                                          skip_asr=skip_asr))
+        task = asyncio.create_task(self._build_transcript(
+            video_path, bvid=bvid, cid=cid, skip_asr=skip_asr,
+            cache_key=key, try_subtitle=try_subtitle))
         self._asr_tasks[key] = task
 
         def _cleanup(_t, k=key):
@@ -2735,8 +2889,9 @@ class VideoComprehensionPlugin(BasePlugin):
             return {}
         if not video_path or not os.path.isfile(video_path):
             return {}
-        key = self._transcript_key(video_path)
-        cached = self._load_video_transcript(video_path, key)
+        key = self._transcript_key_for(video_path, bvid, cid)
+        cached = (self._load_transcript(key) if (bvid and cid)
+                  else self._load_video_transcript(video_path, key))
         if cached:
             return cached
         task = self._asr_tasks.get(key)
@@ -2753,6 +2908,78 @@ class VideoComprehensionPlugin(BasePlugin):
         except Exception as e:
             logger.warning("[VC] 取转写失败: %s", e)
             return {}
+
+    async def _ensure_bili_audio(self, bvid: str, cid: int) -> str:
+        """B站音频流落盘（2.8MB/0.6s），供 ASR 用（不必下整段视频）。"""
+        os.makedirs(self.bili_cache_dir, exist_ok=True)
+        path = os.path.join(self.bili_cache_dir, f"{bvid}_audio.m4a")
+        try:
+            if os.path.isfile(path) and os.path.getsize(path) > 0:
+                return path
+        except OSError:
+            pass
+        async with self._session_lock(f"bili-audio:{bvid}"):
+            try:
+                if os.path.isfile(path) and os.path.getsize(path) > 0:
+                    return path
+            except OSError:
+                pass
+            await download_bili_audio(bvid, cid, path, cookie=self.bili_cookie,
+                                      timeout=self.dl_timeout)
+        return path
+
+    async def _await_transcript_task(self, task, wait: float) -> dict:
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=max(0.1, wait))
+        except asyncio.TimeoutError:
+            logger.info("[VC] 语音转写未在 %.0fs 内完成，本次分析先不带转写", wait)
+            return {}
+        except Exception as e:
+            logger.warning("[VC] 取转写失败: %s", e)
+            return {}
+
+    async def _bili_transcript(self, bvid: str, cid: int, skip_asr: bool = False) -> dict:
+        """B站转写：字幕优先 → 没有字幕再下音频流（2.8MB）走 ASR。
+
+        缓存键按 bvid+cid，与 `_send_video_by_bvid` 预取的转写共用。
+        """
+        want_sub = bool(self.bili_use_subtitle and bvid and cid)
+        if not self.audio_enabled or (not want_sub and not self._asr_ready()):
+            return {}
+        key = self._bili_transcript_key(bvid, cid)
+        cached = self._load_transcript(key)
+        if cached:
+            return cached
+        task = self._asr_tasks.get(key)
+        if task is not None and not task.done():
+            return await self._await_transcript_task(task, self.audio_wait_sec)
+        # ① 先试字幕（不需要下载音频）
+        if want_sub:
+            data = await self._build_transcript("", bvid=bvid, cid=cid,
+                                                skip_asr=True, cache_key=key)
+            if data:
+                return data
+        if skip_asr or not self._asr_ready():
+            return {}
+        # ② 下音频流（2.8MB）→ 走 ASR
+        try:
+            audio = await self._ensure_bili_audio(bvid, cid)
+        except Exception as e:
+            logger.info("[VC] B站音频流下载失败（不影响分析）: %s", e)
+            return {}
+        task = self._start_transcript_task(audio, bvid=bvid, cid=cid, skip_asr=skip_asr,
+                                           try_subtitle=False)
+        if task is None:
+            return self._load_transcript(key) or {}
+        return await self._await_transcript_task(task, self.audio_wait_sec)
+
+    async def _transcript_for_session(self, sess, skip_asr: bool = False) -> dict:
+        """时间段分析复用首次转写（避免因文件不同而重跑 ASR）。"""
+        if sess.bvid and sess.cid:
+            return await self._bili_transcript(sess.bvid, sess.cid, skip_asr=skip_asr)
+        ref = sess.transcript_ref or sess.compressed_path
+        return await self._get_transcript(ref, self.audio_wait_sec, skip_asr=skip_asr)
+
 
     @on.im_message(priority=Priority.HIGH)
     async def _detect(self, event: KiraMessageEvent, *_):
@@ -3093,8 +3320,15 @@ class VideoComprehensionPlugin(BasePlugin):
             async with self._session_lock(f"bili:{bvid}"):
                 path, _ = await download_bili_video(bvid, self.bili_cache_dir, info=info,
                     cookie=self.bili_cookie, timeout=self.dl_timeout, max_seconds=self.bili_max_dl,
-                    quality=q)
+                    quality=q, parallel_parts=self.bili_download_parallel_parts)
         except Exception as e: return f"⚠️ 下载失败：{e}"
+        # 预取转写（字幕/ASR）：让转写与「LLM 读消息 → 决定分析」的回合重叠
+        try:
+            if self.audio_enabled and self._any_group_needs_stt():
+                self._start_transcript_task(path, bvid=bvid,
+                                            cid=int((info or {}).get("cid") or 0))
+        except Exception as e:
+            logger.debug("[VC] 预取转写失败（忽略）: %s", e)
         # 下载后是否再压缩：只在 compress_quality 比下载质量更低时才有意义
         _rank = {"low": 1, "medium": 2, "original": 3}
         cq = self.bili_compress_quality
@@ -3782,6 +4016,8 @@ class VideoComprehensionPlugin(BasePlugin):
 
         task.progress = "正在下载 / 抽帧 / 转写"
         task.session_id = sess_id
+        # 注：bili_info 已在 get_bili_info 的 60s TTL 缓存里，_vision 再取是 0ms 命中，
+        #     不额外加参数（保持 _vision 既有签名，测试桩/外部调用都兼容）
         return await self._vision(sess_id, task.sid, source_type, source_url, bvid,
                                   question or "请完整分析这段视频", segments=segs,
                                   model_spec=model_spec)
@@ -4076,21 +4312,25 @@ class VideoComprehensionPlugin(BasePlugin):
                 f"💡 追问用 session_id=\"{sess_id}\"")
 
     async def _vision(self, sess_id, sid, stype, surl, bvid, question,
-                      segments=None, model_spec=None):
+                      segments=None, model_spec=None, info=None):
         if not self._profiles:
             raise VideoAnalysisError("未配置模型")
 
-        # 选模型用的时长：指定片段时用片段总长，否则用视频真实时长
+        is_bili = bool(stype == "bilibili" and bvid)
+        bili_info = dict(info) if isinstance(info, dict) else {}
+        if is_bili and not bili_info:
+            try:
+                bili_info = await get_bili_info(bvid, self.bili_cookie,
+                                                timeout=BILI_INFO_QUICK_TIMEOUT) or {}
+            except Exception:
+                bili_info = {}
+
+        # 选模型用的时长：指定片段时用片段总长，否则用视频真实时长（info 已缓存，不重复打接口）
         duration_hint = self.max_duration
         if segments:
             duration_hint = sum(e - s for s, e in segments)
-        elif stype == "bilibili" and bvid:
-            try:
-                _info = await get_bili_info(bvid, self.bili_cookie,
-                                            timeout=BILI_INFO_QUICK_TIMEOUT)
-                duration_hint = float(_info.get("duration") or 0) or self.max_duration
-            except Exception:
-                pass
+        elif is_bili:
+            duration_hint = float(bili_info.get("duration") or 0) or self.max_duration
         elif stype == "local" and os.path.isfile(surl):
             try:
                 from video_processor import get_video_info_async
@@ -4102,51 +4342,105 @@ class VideoComprehensionPlugin(BasePlugin):
         if not profile:
             raise VideoAnalysisError("无合适模型")
 
-        # N5：work 目录带会话+随机后缀，避免同会话并发任务（或同一视频被重复分析）
-        #     写同一个目录互相踩（原来只用 sess_id 命名）
+        # N5：work 目录带会话+随机后缀，避免同会话并发任务写同一个目录互相踩
         _wsuf = uuid.uuid4().hex[:6]
-        info = {}          # B 站分支会填上 cid 等（供字幕获取用）
-        if stype == "bilibili" and bvid:
-            # B站: 源文件存在 bili_cache_dir
-            os.makedirs(self.bili_cache_dir, exist_ok=True)
+        base_dir = self.bili_cache_dir if is_bili else self.other_cache_dir
+        os.makedirs(base_dir, exist_ok=True)
+        work = os.path.join(base_dir, f"analysis_{sess_id}_{_wsuf}")
+        os.makedirs(work, exist_ok=True)
+
+        def _cid() -> int:
+            """B站 cid（可能由下载阶段补全；拿不到就现查一次——有 TTL 缓存）。"""
+            if not is_bili:
+                return 0
             try:
+                c = int((bili_info or {}).get("cid") or 0)
+            except (TypeError, ValueError):
+                c = 0
+            return c
+
+        # native 懒抽帧：首次分析不抽帧（降级 / 追问时按需补，省 7~19s）
+        want_grids = (profile.mode != "native") or (not self.native_lazy_frames) or bool(segments)
+        state = {"path": ""}
+
+        async def _ensure_video() -> str:
+            """拿到本地视频文件（B站：并行 Range 下载；本地/QQ：已缓存路径）。"""
+            if state["path"]:
+                return state["path"]
+            if is_bili:
                 # 同一个 BV 号的文件名是固定的（{bvid}.mp4），并发任务若同时下载
                 # 会写同一个文件 → 用按 bvid 的锁串行化（不同视频之间仍可并行）
                 async with self._session_lock(f"bili:{bvid}"):
-                    raw_path, info = await download_bili_video(bvid, self.bili_cache_dir, cookie=self.bili_cookie,
-                        timeout=self.dl_timeout, max_seconds=self.max_duration,
-                        quality=self.bili_download_quality)
+                    p, inf = await download_bili_video(
+                        bvid, self.bili_cache_dir, info=bili_info or None,
+                        cookie=self.bili_cookie, timeout=self.dl_timeout,
+                        max_seconds=self.max_duration, quality=self.bili_download_quality,
+                        parallel_parts=self.bili_download_parallel_parts)
+                if inf:
+                    for k, v in inf.items():
+                        bili_info.setdefault(k, v)
+                state["path"] = p
+                return p
+            state["path"] = surl
+            return surl
+
+        async def _media():
+            try:
+                path = await _ensure_video()
             except Exception as e:
                 raise VideoAnalysisError(f"下载失败：{e}") from e
-            # 分析工作也放 bili_cache_dir
-            work = os.path.join(self.bili_cache_dir, f"analysis_{sess_id}_{_wsuf}")
-        else:
-            # 非B站（QQ/本地）：存到 other_cache_dir
-            os.makedirs(self.other_cache_dir, exist_ok=True)
-            raw_path = surl
-            work = os.path.join(self.other_cache_dir, f"analysis_{sess_id}_{_wsuf}")
-            if stype == "local":
-                raw_path = surl
+            # frames：默认不压缩（拼图单元只有 320px 宽，压缩零收益还降画质）
+            # native：≤ native_base64_max_mb 不压（直接 base64），超过才压
+            skip_comp = (profile.mode != "native") and (not self.compress_before_frames)
+            under_mb = self.native_base64_max_mb if profile.mode == "native" else 0
+            res = await process_video(
+                path, work_dir=work,
+                max_file_mb=self.max_file_mb, max_duration_sec=self.max_duration,
+                download_timeout=self.dl_timeout,
+                target_frames=self.target_frames, scene_threshold=self.scene_threshold,
+                max_per_grid=self.max_per_grid, grid_cols=self.grid_cols,
+                cell_width=self.cell_width, cell_ratio=self.cell_ratio,
+                segments=[[s, e] for s, e in segments] if segments else None,
+                skip_compress=bool(segments) or skip_comp,
+                skip_compress_if_under_mb=under_mb,
+                make_grids=want_grids, scene_detect=self.scene_detect)
+            if res["status"] == "rejected":
+                raise VideoAnalysisError(self._reject_hint(res))
+            if res["status"] == "error":
+                raise VideoAnalysisError(f"处理失败：{res['error']}")
+            res["source_path"] = path
+            return res
 
-        os.makedirs(work, exist_ok=True)
-        # native + 上传模式：小文件不预压缩（保画质）；阈值 0 = 永不压缩（用极大值让所有文件都跳过）
-        native_upload = bool(self.upload_enabled and profile.mode == "native")
-        under_mb = 0
-        if native_upload:
-            under_mb = self.upload_compress_over_mb if self.upload_compress_over_mb > 0 else 10 ** 6
-        result = await process_video(raw_path, work_dir=work,
-            max_file_mb=self.max_file_mb, max_duration_sec=self.max_duration,
-            download_timeout=self.dl_timeout,
-            target_frames=self.target_frames, scene_threshold=self.scene_threshold,
-            max_per_grid=self.max_per_grid, grid_cols=self.grid_cols,
-            cell_width=self.cell_width, cell_ratio=self.cell_ratio,
-            segments=[[s, e] for s, e in segments] if segments else None,
-            skip_compress=bool(segments),
-            skip_compress_if_under_mb=under_mb)
-        if result["status"] == "rejected":
-            raise VideoAnalysisError(self._reject_hint(result))
-        if result["status"] == "error":
-            raise VideoAnalysisError(f"处理失败：{result['error']}")
+        async def _transcript():
+            try:
+                if is_bili:
+                    cid = _cid()
+                    if not cid:
+                        try:
+                            inf2 = await get_bili_info(bvid, self.bili_cookie,
+                                                       timeout=BILI_INFO_QUICK_TIMEOUT)
+                            if inf2:
+                                bili_info.update(inf2)
+                                cid = int(inf2.get("cid") or 0)
+                        except Exception:
+                            pass
+                    return await self._bili_transcript(bvid, cid,
+                                                       skip_asr=profile.native_audio)
+                return await self._get_transcript(surl, self.audio_wait_sec,
+                                                  skip_asr=profile.native_audio)
+            except Exception as e:
+                logger.info("[VC] 转写失败（忽略，不影响分析）: %s", e)
+                return {}
+
+        # 媒体准备 ∥ 转写（原来串行）
+        media_task = asyncio.ensure_future(_media())
+        tr_task = asyncio.ensure_future(_transcript())
+        try:
+            result = await media_task
+        except BaseException:
+            tr_task.cancel()
+            raise
+        tr = await tr_task
 
         sess = VideoSession(sess_id, sid, stype, surl) if sess_id not in self._sessions else self._sessions[sess_id]
         sess.compressed_path = result.get("compressed_path", "")
@@ -4155,25 +4449,20 @@ class VideoComprehensionPlugin(BasePlugin):
         sess.scene_count = result.get("scene_count", 0); sess.total_frames = result.get("total_frames", 0)
         sess.timestamps = result.get("timestamps", [])
         sess.file_size_mb = result.get("file_size_mb", 0); sess.compressed_size_mb = result.get("compressed_size_mb", 0)
+        sess.bvid = bvid if is_bili else ""
+        sess.cid = _cid()
+        sess.transcript_ref = "" if is_bili else surl
 
         real_segs = [(s, e) for s, e in (result.get("segments") or [])]
-        # 取转写/字幕（最多等 audio_wait_sec 秒；超时就不带，绝不卡住分析）
-        # B 站视频优先用官方字幕，其他视频走音频识别
-        tr = await self._get_transcript(raw_path, self.audio_wait_sec,
-                                       bvid=bvid if stype == "bilibili" else "",
-                                       cid=int((info or {}).get("cid") or 0)
-                                       if stype == "bilibili" else 0,
-                                       skip_asr=profile.native_audio)
+        tr = tr or {}
         tdoc = tr.get("doc", "") or ""
-        # M5：指定时间段分析时，只带该段字幕（原先会把整片字幕塞进提示词，
-        #     既费 token 又容易让模型答非所问）
+        # M5：指定时间段分析时，只带该段字幕
         if real_segs:
-            # 段内没有字幕就是“没有”，不能用 or 回退成整片字幕。
             tdoc = self._clip_transcript(tr, real_segs)
         analysis, label, downgrade_note, host_url = await self._analyze_result(
             profile, result, real_segs, question, work, transcript_doc=tdoc,
-            bili_bvid=bvid if stype == "bilibili" else "",
-            bili_cid=int((info or {}).get("cid") or 0) if stype == "bilibili" else 0)
+            bili_bvid=bvid if is_bili else "",
+            bili_cid=_cid())
         sess.analysis = analysis; sess.analysis_model = label; sess.analysis_mode = profile.mode
         sess.model_tag = profile.label or str(profile.group)   # 记住，供追问沿用
         if host_url:
@@ -4185,11 +4474,16 @@ class VideoComprehensionPlugin(BasePlugin):
 
         range_line = self._range_line(real_segs, result.get("duration", 0))
         link_line = self._link_line(host_url)
+        if result.get("total_frames"):
+            frames_line = (f"🖼 {result['total_frames']}帧/{result['grid_count']}张/"
+                           f"{result['scene_count']}场景\n")
+        else:
+            frames_line = "🖼 原生视频直传（未抽帧，降级/追问时按需补）\n"
         return (f"🎬 视频分析完成\n📌 session_id={sess_id}\n━━━\n"
                 f"{range_line}"
                 f"⏱ {result['duration']:.1f}s | 📐 {result.get('width','?')}×{result.get('height','?')}\n"
                 f"📦 {result['file_size_mb']:.1f}MB→{result['compressed_size_mb']:.1f}MB\n"
-                f"🖼 {result['total_frames']}帧/{result['grid_count']}张/{result['scene_count']}场景\n"
+                f"{frames_line}"
                 f"🤖 {label}\n{link_line}━━━\n{analysis}{downgrade_note}\n━━━\n"
                 f"💡 追问用 session_id=\"{sess_id}\"")
 
@@ -4296,18 +4590,17 @@ class VideoComprehensionPlugin(BasePlugin):
 
         - native + 单段 → 秒切该段片段（含音频）传给模型
         - 其他（frames / native 多段）→ 拼图帧模式
-        - native 失败自动降级 frames
+        - native 传输顺序：base64(≤上限) → 公网直连(B站直链) → 上传 URL → 压缩后再 base64
+        - native 全失败自动降级 frames（懒抽帧的会话会现算拼图）
         - transcript_doc：语音转写时间轴，两种模式都会带上
         """
-        meta = build_meta(result["duration"], result["total_frames"],
-                          result["grid_count"], result["scene_count"],
-                          result.get("timestamps", []))
         # 转写拼在提示词之后、问题之前：模型既看到画面，也知道"说了什么、什么时候说的"
         ask_prompt = self.default_prompt
         if transcript_doc:
             ask_prompt = f"{self.default_prompt}\n\n{transcript_doc}"
         multi = len(segs) > 1
         src_for_native = result.get("compressed_path") or ""
+        dur = float(result.get("duration", 0) or 0)
         # 全片（未指定时间段）还是指定区间？全片直接用压缩后的整段视频，不做秒切
         is_full = (not segs) or (len(segs) == 1
                                  and segs[0][0] <= 0.5
@@ -4325,7 +4618,7 @@ class VideoComprehensionPlugin(BasePlugin):
             return clip_path, clip_note
 
         async def _upload_or_none(path: str):
-            """尝试把视频换成公开链接；未启用/超限/失败都返回 None（回退 base64）"""
+            """尝试把视频换成公开链接；未启用/超限/失败都返回 None"""
             if not self.upload_enabled:
                 return None
             try:
@@ -4352,56 +4645,110 @@ class VideoComprehensionPlugin(BasePlugin):
                             size_mb, time.time() - t0, used_host, url)
                 return url
             except UploadError as e:
-                logger.warning("[VC] 上传失败，回退 base64: %s", e)
+                logger.warning("[VC] 上传失败: %s", e)
                 return None
             except Exception as e:
-                logger.warning("[VC] 上传异常，回退 base64: %s", e)
+                logger.warning("[VC] 上传异常: %s", e)
                 return None
 
         async def _native_call():
             vpath, clip_note = await _native_payload()
-            size_mb = os.path.getsize(vpath) / (1024 * 1024)
-            # 超过阈值 → 上传前先压（体积可控）；≤阈值 → 直接传，保住画质
-            if self.upload_enabled and self.upload_compress_over_mb > 0 \
-                    and size_mb > self.upload_compress_over_mb:
+            try:
+                size_mb = os.path.getsize(vpath) / (1024 * 1024)
+            except OSError as e:
+                raise RuntimeError(f"视频文件不可读: {e}") from e
+            limit_mb = float(self.native_base64_max_mb or 20)
+            last_err = None
+
+            async def _try(video_url, tag):
+                ans = await analyze_native(profile, vpath, question, ask_prompt,
+                                           video_url=video_url, duration=dur)
+                return ans, clip_note, (tag + ("" if is_full else " 片段")), (video_url or "")
+
+            # ① base64（≤ 上限；实测最快）
+            if size_mb <= limit_mb:
                 try:
-                    small = os.path.join(work, "upload_small.mp4")
-                    t0 = time.time()
-                    await compress_video(vpath, small, max_width=720, crf=28)
-                    new_mb = os.path.getsize(small) / (1024 * 1024)
-                    logger.info("[VC] 上传前压缩 %.1fMB → %.1fMB（%.1fs）",
-                                size_mb, new_mb, time.time() - t0)
-                    vpath, size_mb = small, new_mb
+                    return await _try(None, "native base64")
                 except Exception as e:
-                    logger.warning("[VC] 上传前压缩失败，按原文件上传: %s", e)
-            url = ""
-            # ★ B 站视频 + 开启直传 → 直接用 html5 MP4 直链交给模型，省一次上传
-            #   仅限全片：时间段分析用的是裁剪片段，没有对应直链
+                    last_err = e
+                    logger.info("[VC] native base64 失败（%.1fMB）: %s",
+                                size_mb, str(e)[:200])
+
+            # ② 公网直连（B站直链；不下载不压缩，免上传）
             if self.bili_direct_url and bili_bvid and is_full:
                 try:
                     direct, _q, _ms = await get_bili_direct_url(
                         bili_bvid, bili_cid, self.bili_cookie, self.dl_timeout)
-                    url = direct
-                    logger.info("[VC] B站视频走直链交给模型（免上传）")
+                    ans, cn, tag, url = await _try(direct, "native B站直链")
+                    logger.info("[VC] B站视频走直链交给模型")
+                    return ans, cn, tag, url
                 except Exception as e:
-                    logger.info("[VC] B站直链不可用，回退上传: %s", e)
-            if not url:
+                    last_err = e
+                    logger.info("[VC] B站直链失败: %s", str(e)[:200])
+
+            # ③ 上传 URL（litterbox；仅 ≤ 上限时——网关对 >20MB 的 URL 同样拒）
+            url = ""
+            if size_mb <= limit_mb:
                 url = await _upload_or_none(vpath)
-            if not url and size_mb > NATIVE_MAX_MB:
-                # 没上传成功且超过 base64 上限 → 压到能内联
+            if url:
+                try:
+                    return await _try(url, "native URL")
+                except Exception as e:
+                    last_err = e
+                    logger.info("[VC] native URL 失败: %s", str(e)[:200])
+
+            # ④ 仍超上限（压缩失败/被跳过）→ 压到 ≤ 上限再 base64
+            if size_mb > limit_mb:
                 try:
                     small = os.path.join(work, "native_small.mp4")
+                    t0 = time.time()
                     await compress_video(vpath, small, max_width=720, crf=30)
-                    vpath = small
+                    new_mb = os.path.getsize(small) / (1024 * 1024)
+                    logger.info("[VC] 压缩后再内联 %.1fMB → %.1fMB（%.1fs）",
+                                size_mb, new_mb, time.time() - t0)
+                    if new_mb <= limit_mb:
+                        ans = await analyze_native(profile, small, question, ask_prompt,
+                                                   video_url=None, duration=dur)
+                        return ans, clip_note, "native base64" + ("" if is_full else " 片段"), ""
+                    last_err = last_err or RuntimeError(
+                        f"视频压缩后仍 {new_mb:.1f}MB > 内联上限 {limit_mb:.0f}MB")
                 except Exception as e:
-                    logger.warning("[VC] base64 回退压缩失败: %s", e)
-            ans = await analyze_native(profile, vpath, question, ask_prompt,
-                                       video_url=url)
-            is_direct = bool(url) and ("bilivideo" in url or "deadline=" in url)
-            tag = "native B站直链" if is_direct else ("native URL" if url else "native base64")
-            if not is_full:
-                tag += " 片段"
-            return ans, clip_note, tag, url
+                    last_err = e
+                    logger.warning("[VC] 内联回退压缩失败: %s", e)
+            raise last_err or RuntimeError("native 调用失败")
+
+        async def _ensure_grids() -> bool:
+            """native 懒抽帧的会话：降级到 frames 时按需补算拼图。"""
+            if result.get("grids_base64"):
+                return True
+            vp = result.get("compressed_path") or ""
+            if not vp or not os.path.isfile(vp):
+                return False
+            try:
+                r2 = await process_video(
+                    vp, work_dir=work,
+                    max_file_mb=max(self.max_file_mb, 4096),
+                    max_duration_sec=max(self.max_duration, int(dur) + 1),
+                    download_timeout=self.dl_timeout,
+                    target_frames=self.target_frames, scene_threshold=self.scene_threshold,
+                    max_per_grid=self.max_per_grid, grid_cols=self.grid_cols,
+                    cell_width=self.cell_width, cell_ratio=self.cell_ratio,
+                    segments=[[s, e] for s, e in segs] if segs else None,
+                    skip_compress=True, make_grids=True, scene_detect=self.scene_detect)
+            except Exception as e:
+                logger.info("[VC] 补算拼图失败: %s", e)
+                return False
+            if r2.get("status") != "ok" or not r2.get("grids_base64"):
+                return False
+            for k in ("grids_base64", "grid_count", "scene_count",
+                      "total_frames", "timestamps"):
+                result[k] = r2.get(k)
+            return True
+
+        def _meta_now() -> str:
+            return build_meta(result["duration"], result["total_frames"],
+                              result["grid_count"], result["scene_count"],
+                              result.get("timestamps", []))
 
         # native（全片或单段都走；多段走帧模式）
         if profile.mode == "native" and not multi:
@@ -4410,12 +4757,12 @@ class VideoComprehensionPlugin(BasePlugin):
                 return analysis, f"{profile.name} ({tag})", clip_note, url
             except Exception as e:
                 logger.warning("[VC] native 模式失败，降级帧模式: %s", e)
-                if not result.get("grids_base64"):
+                if not await _ensure_grids():
                     raise VideoAnalysisError(
                         f"AI分析失败（native: {type(e).__name__}: {e}）") from e
                 try:
-                    analysis = await analyze_frames(profile, result["grids_base64"], meta,
-                                                    question, ask_prompt)
+                    analysis = await analyze_frames(profile, result["grids_base64"],
+                                                    _meta_now(), question, ask_prompt)
                     return (analysis, f"{profile.name} (native→frames)",
                             f"\n（原生视频模式失败，已降级为帧模式：{str(e)[:120]}）", None)
                 except Exception as e2:
@@ -4425,9 +4772,11 @@ class VideoComprehensionPlugin(BasePlugin):
 
         # frames 路径（含 native 多段：一次请求覆盖所有段）
         if not result.get("grids_base64"):
+            await _ensure_grids()
+        if not result.get("grids_base64"):
             raise VideoAnalysisError("未能提取有效视频画面，无法进行帧分析")
         try:
-            analysis = await analyze_frames(profile, result["grids_base64"], meta,
+            analysis = await analyze_frames(profile, result["grids_base64"], _meta_now(),
                                             question, ask_prompt)
             label = f"{profile.name} (frames" + (" 多段)" if multi else ")")
             note = "\n（多段分析走帧模式：一次请求覆盖所有段）" if (multi and profile.mode == "native") else ""
@@ -4474,13 +4823,13 @@ class VideoComprehensionPlugin(BasePlugin):
                 target_frames=self.target_frames, scene_threshold=self.scene_threshold,
                 max_per_grid=self.max_per_grid, grid_cols=self.grid_cols,
                 cell_width=self.cell_width, cell_ratio=self.cell_ratio,
-                segments=[[s, e] for s, e in real], skip_compress=True)
+                segments=[[s, e] for s, e in real], skip_compress=True,
+                scene_detect=self.scene_detect)
         if result["status"] != "ok":
             raise VideoAnalysisError(f"处理失败：{result.get('error', result['status'])}")
 
-        # 转写：优先用缓存/进行中的任务，超时就不带（不卡住）
-        tr = await self._get_transcript(path, self.audio_wait_sec,
-                                        skip_asr=profile.native_audio)
+        # 转写：优先复用首次分析的转写（bvid+cid / transcript_ref），避免因文件不同重跑 ASR
+        tr = await self._transcript_for_session(sess, skip_asr=profile.native_audio)
         analysis, label, note, host_url = await self._analyze_result(
             profile, result, real, question, work,
             transcript_doc=self._clip_transcript(tr, real))
@@ -4494,6 +4843,49 @@ class VideoComprehensionPlugin(BasePlugin):
                 f"🖼 {result['total_frames']}帧/{result['grid_count']}张\n"
                 f"🤖 {label}\n{link_line}━━━\n{analysis}{note}\n━━━\n"
                 f"💡 继续追问用 session_id=\"{sess.session_id}\"")
+
+    async def _ensure_session_grids(self, sess) -> bool:
+        """native 懒抽帧的会话：追问需要画面时按需补算拼图（一次，之后复用）。"""
+        if sess.grids_base64:
+            return True
+        path = sess.compressed_path if (sess.compressed_path
+                                        and os.path.isfile(sess.compressed_path)) else ""
+        if not path and getattr(sess, "bvid", ""):
+            try:
+                path, _inf = await download_bili_video(
+                    sess.bvid, self.bili_cache_dir, cookie=self.bili_cookie,
+                    timeout=self.dl_timeout, max_seconds=self.max_duration,
+                    quality=self.bili_download_quality,
+                    parallel_parts=self.bili_download_parallel_parts)
+            except Exception as e:
+                logger.info("[VC] 追问补算拼图：重新下载失败 %s", e)
+                return False
+        if not path:
+            return False
+        work = os.path.join(os.path.dirname(path), f"fup_{uuid.uuid4().hex[:6]}")
+        os.makedirs(work, exist_ok=True)
+        try:
+            r = await process_video(
+                path, work_dir=work,
+                max_file_mb=max(self.max_file_mb, 4096),
+                max_duration_sec=max(self.max_duration, int(sess.duration) + 1),
+                download_timeout=self.dl_timeout,
+                target_frames=self.target_frames, scene_threshold=self.scene_threshold,
+                max_per_grid=self.max_per_grid, grid_cols=self.grid_cols,
+                cell_width=self.cell_width, cell_ratio=self.cell_ratio,
+                skip_compress=True, make_grids=True, scene_detect=self.scene_detect)
+            if r.get("status") != "ok" or not r.get("grids_base64"):
+                return False
+            sess.grids_base64 = r["grids_base64"]
+            sess.total_frames = r.get("total_frames", 0)
+            sess.scene_count = r.get("scene_count", 0)
+            sess.timestamps = r.get("timestamps", [])
+            logger.info("[VC] 追问按需补算拼图：%d 帧/%d 张（native 懒抽帧会话）",
+                        sess.total_frames, len(sess.grids_base64))
+            return True
+        except Exception as e:
+            logger.info("[VC] 追问补算拼图失败: %s", e)
+            return False
 
     async def _followup(self, sess, question, model_spec=None):
         if not question:
@@ -4517,6 +4909,12 @@ class VideoComprehensionPlugin(BasePlugin):
 
         # M3：拼图被 LRU 回收后仍可追问 —— 退化为「基于已有分析文本 + 转写」作答，
         #     而不是直接拒绝（原先会回「只有xx结果，深度分析后可追问画面」）。
+        # v1.20.0：native 懒抽帧的会话，第一次追问需要画面时按需补算拼图（之后复用）。
+        if not sess.grids_base64:
+            try:
+                await self._ensure_session_grids(sess)
+            except Exception as e:
+                logger.debug("[VC] 追问按需补算拼图失败: %s", e)
         if not sess.grids_base64:
             if not (sess.analysis or sess.transcript_doc):
                 raise VideoAnalysisError("该会话的可用资料已过期（拼图与分析都被清理），请重新发送视频或重新分析")

@@ -9,6 +9,20 @@
 
 跑法：cd <插件目录> && python3 tests/audit_audio_v1190.py
 """
+async def _wait_until(pred, timeout=6.0, step=0.05):
+    """轮询等条件成立（替代固定 sleep，避免慢机器上的竞态）。"""
+    import time as _t
+    end = _t.monotonic() + timeout
+    while _t.monotonic() < end:
+        try:
+            if pred():
+                return True
+        except Exception:
+            pass
+        await asyncio.sleep(step)
+    return False
+
+
 import asyncio
 import base64
 import os
@@ -215,7 +229,7 @@ async def plugin_flow(root):
     ev = Ev()
     r = await inst._tool_analyze(ev, local_path=str(src))
     check("纯音频首次分析被受理（后台）", "已开始分析音频" in r or "已排队" in r, repr(r[:120]))
-    await asyncio.sleep(0.6)
+    await _wait_until(lambda: len(calls) >= 1 and len(inst._sessions) >= 1)
     check("真的调用了音频原生接口", len(calls) == 1 and calls[0][0] == "mimo", str(calls))
     check("音频提示词用的是音频版（不要求描述画面）",
           "音频" in calls[0][3] and "视频" not in calls[0][3], calls[0][3][:60])
@@ -231,7 +245,7 @@ async def plugin_flow(root):
     # 音频追问：与视频追问同一机制（不占并发槽，轻量分支）
     calls.clear()
     r2 = await inst._tool_analyze(ev, session_id=sid0, question="再具体点")
-    await asyncio.sleep(0.6)
+    await _wait_until(lambda: len(calls) >= 1)
     check("音频追问同样调用模型",
           len(calls) == 1 and "之前的结论" in calls[0][2], str(calls)[:160])
     check("音频追问返回结果文本", "🤖" in r2 or "已开始" in r2 or "已排队" in r2, repr(r2[:120]))
@@ -253,7 +267,7 @@ async def plugin_flow(root):
     inst._vision = fake_vision
     vid = make_video(root / "v.mp4")
     await inst._tool_analyze(ev, local_path=str(vid))
-    await asyncio.sleep(0.6)
+    await _wait_until(lambda: len(hit) >= 1)
     check("mp4 仍走视频链路（不误判成音频）", hit == ["local"], str(hit))
     check("视频缓存与音频缓存互不污染",
           all(not c.get("path", "").endswith(".mp3") for c in

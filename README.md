@@ -41,21 +41,24 @@ KiraAI 音视频理解插件：自动检测 QQ 视频与**纯音频**消息，�
 
 ## 上传换公开链接（给 GLM 这类只吃 URL 的模型）
 
-智谱 GLM 官方示例里的 `video_url` 是**公网 URL**形式，base64 没有官方保证。开启后，native 模式会先把视频上传到文件中转服务，把返回的链接传给模型：
+智谱 GLM 官方示例里的 `video_url` 是**公网 URL**形式。v1.20.0 起 native 的传输顺序是：
 
 ```
-本地视频 → (单段则秒切) → 上传 → https://x0.at/xxxx.mp4 → 模型自行拉流
+≤ native_base64_max_mb(20MB)：base64 内联 → 公网直连（B站直链）→ 上传 URL → frames
+> 20MB：先压到 ≤20MB，再按上面顺序
 ```
 
-- **配置**：设置 → 视频上传 → `upload_enabled`（**默认开启**）、`upload_hosts`（默认 `litterbox` → `x0.at`，**前一个失败自动换下一个**）
-- **压缩策略**（`upload_compress_over_mb`，默认 **20MB**）：≤该值**不压缩**直接上传（保住画质、少一次转码）；超过才压到 720p 再传。设 `0` = 全程不压缩
+- 实测：同一视频 token 完全一致（URL / base64 都是 30015）；opencode 网关 body 上限约 32MB（≈24MB 视频），Gemini 官方内联上限 20MB → 20MB 已接近上限
+- **配置**：设置 → 视频上传 → `upload_enabled`（默认开启）、`upload_hosts`（默认只有 `litterbox`，**前一个失败自动换下一个**）
+- **上限**：`native_base64_max_mb`（默认 **20MB**）——≤该值优先 base64（最快）；超过才走直链/上传/压缩。旧配置的 `upload_compress_over_mb` 在未填新键时作为其兼容默认值
+- **上传防卡**：连接超时 6s、单 host 上限 60s、失败后熔断 10 分钟（不再每次白等）
 
 ### 上传源对比（实测）
 
 | 服务 | 上限 | 保留 | 匿名上传 | 国内可达（上传端） | HEAD |
 |------|------|------|---------|-----------------|------|
-| **litterbox.catbox.moe**（默认） | 1 GB | 1h / 12h / **24h** / 72h | ✅ | ✅ 46/49 | ✅ |
-| **x0.at**（备用） | 1024 MiB | 3~100 天 | ✅ | ✅ 33/33 | ❌ 404 |
+| **litterbox.catbox.moe**（默认，唯一默认源） | 1 GB | 1h / 12h / **24h** / 72h | ✅ | ✅ 46/49 | ✅ |
+| x0.at（v1.20.0 已移出默认） | 1024 MiB | 3~100 天 | ✅ | 实测直连/代理均失败 | ❌ 404 |
 | catbox.moe | 200 MB | **永久** | ❌ `Invalid uploader` | ❌ 0/47 | — |
 | 自建 filehost2 | 看配置 | 看配置 | ✅ | ✅ | 看配置 |
 
@@ -481,8 +484,12 @@ analyze_video(session_id="abc123", segments=[[10,30],[100,130]])   # 一次多�
 - `target_frames`：总目标帧数（默认 40）
 - `max_frames_per_grid`：每张拼图最多帧数（默认 20）
 - `grid_cols`：拼图列数（默认 5）
-- `scene_threshold`：场景变化敏感度（默认 0.3，越大越敏感）
+- `scene_threshold`：场景变化敏感度（默认 0.3，越大越敏感；ffmpeg scene score 阈值）
+- `scene_detect`（默认开）：用 ffmpeg scene score 做**真·场景切换检测**（6 分钟视频 ~4s，可检出上百个切换点）；关掉则只用 I 帧 + 均匀补帧
+- `compress_before_frames`（默认关）：抽帧前是否先压 720p（关 = 直接抽原片，更快更清晰；开 = 旧行为）
 - `frame_width` / `frame_ratio`：单帧宽度与比例
+- 扫描：`-skip_frame nokey` 只列关键帧（0.36s，旧的全帧扫描 6.8–10s）；40 帧并发抽取（6 路，2.3s）
+- 其他新键：`native_lazy_frames`（native 懒抽帧，默认开）、`audio_chunk_parallel` / `audio_chunk_sec`（长音频分段并发转写，默认开 / 60s）、`bili_download_parallel_parts`（B站 Range 并行分片，默认 12）、`max_tokens_N`（每组最大输出，默认 4096）
 
 ## 依赖
 
@@ -492,7 +499,7 @@ analyze_video(session_id="abc123", segments=[[10,30],[100,130]])   # 一次多�
 
 ## 已知限制
 
-- 场景变化检测为启发式（基于 I 帧与相邻帧间隔突变），不是逐帧图像差异比对
+- 场景变化检测用 ffmpeg 的 scene score（解码级，非逐帧图像差异比对）；阈值由 `scene_threshold` 控制
 - B 站搜索接口在无 cookie 时可能被风控限制
 - **NapCat 官方没有 `upload_file_stream` action**（那是第三方扩展）。本插件**默认不使用它**（`napcat_stream_upload` 默认关），直接发本地路径——这也是 AstrBot 等同类软件的做法。个别协议端在这条扩展链路上出现过 **WebSocket 断开 / 程序退出**，默认关闭即可规避；只有确实需要"客户端与 bot 不共盘"的跨机器上传时才建议开启
 - **B 站临时直链有时效**（URL 里的 `deadline=` 签名）：只能现取现用，反复访问**不会**延长有效期；要长期分享请用 `send_video`
@@ -588,6 +595,17 @@ python3 tests/audit_audio_v1190.py  # 34 项：音频探测/裁剪/拼接、inpu
 <details>
 <summary><b>📜 更新日志</b>（点击展开，共 20+ 个版本）</summary>
 
+- **1.20.0** — **全链路提速：并行 + 去冗余 + 传输顺序重排 + 真场景检测（配置兼容，老用户自动受益）**
+  - **native 懒抽帧**：首次分析不再压缩/抽帧/拼图（实测省 15~45s）；降级或追问需要画面时按需补算（~7s，之后复用）；`native_lazy_frames` 可关回旧行为。
+  - **frames 不再无谓压缩**：拼图单元只有 320px 宽，压缩零收益还降画质（实测省 29.7s）；`compress_before_frames` 可开回旧行为。
+  - **抽帧重做**：`-skip_frame nokey` 扫描（0.36s vs 全帧 6.8–10s）+ **ffmpeg scene score 真场景检测**（实测 110 个切换点，旧启发式恒为 0）+ 选帧改为均匀抽样（不再全挤开头）+ 40 帧并发抽取（2.3s vs 15–19s）。
+  - **B站下载**：Range 分片并发（12 片，15MB 16s → 1.8s；失败自动回退单流）；`get_bili_info` / 直链 / 音频流 60s TTL 缓存（一次分析 7 个 API 请求 → 3 个）；新增 DASH 音频流下载（2.8MB/0.6s，ASR 专用）。
+  - **语音转写**：长音频按静音切点**分段并发**（默认开；6 分钟 33s → ~8s，任一块失败回退整段）；转写与媒体准备**并行**；B站下载完成即**预取转写**；转写缓存按 `bvid+cid`（时间段分析不再重跑 ASR，修 bug）。
+  - **native 传输顺序**：`base64(≤20MB) → 公网直连（B站直链）→ 上传 URL → 压缩后 base64 → frames`；修掉「直链前先压缩」「重复压缩」「upload 关闭仍压缩」。
+  - **Gemini 中转自动适配**：官方端点走原生 generateContent；第三方中转自动尝试 OpenAI 兼容 `video_url` ⇄ 原生（按 base+model 记忆成功路径）；**假成功校验**（prompt_tokens 过低 = 中转丢了视频 → 换路径/降级）；429/5xx/超时自动重试 2 次。
+  - **上传**：默认只留 litterbox（x0.at 实测不可用已移出默认）；连接超时 6s、单 host 60s、失败熔断 10 分钟。
+  - **新配置**：`native_lazy_frames`、`scene_detect`、`compress_before_frames`、`audio_chunk_parallel`、`audio_chunk_sec`、`native_base64_max_mb`、`bili_download_parallel_parts`、`max_tokens_1..4`；旧键 `upload_compress_over_mb` 兼容为 `native_base64_max_mb` 的默认值。
+  - 测试：新增 `tests/audit_perf_v120.py`（67 项）；修掉 2 个固定 sleep 的竞态测试。
 - **1.19.0** — **从「视频理解」扩展为「音视频理解」：单独的音频也能被模型听见**
   - 新的音频来源：`Record`（QQ/TG 语音、音乐，常见 base64）与音频文件 `File`（QQ 群/私聊文件、TG 文档，按 mime/扩展名识别，pdf/zip 不算）。
     递归扫描引用消息与合并转发，与视频同一套 `cache_scope`（mentioned/batch/all）与缓存治理（TTL/总量/条数）。
