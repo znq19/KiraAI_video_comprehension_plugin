@@ -674,6 +674,19 @@ def config_checks():
               and su["native_base64_max_mb"]["default"] == 20 and sb["native_lazy_frames"]["default"] is True
               and sm["max_tokens_1"]["default"] == 4096
               and schema["section_bili"]["fields"]["bili_download_parallel_parts"]["default"] == 12)
+        # native_base64_max_mb 要回填到模型组（llm_proxy 的内联上限），否则配置 >20 无效
+        inst3, _ = sc.build_plugin(tmp + "/3", {})
+        inst3._load_cfg({
+            "section_basic": {"enabled": True, "video_analysis_enabled": True},
+            "section_model_1": {"enabled_1": True, "model_name_1": "m", "api_base_1": "https://x/v1",
+                                "api_key_1": "k", "mode_1": "native", "priority_1": 1,
+                                "max_video_sec_1": 600},
+            "section_upload": {"native_base64_max_mb": 30},
+        })
+        check("native_base64_max_mb 回填到模型组（llm_proxy 内联上限）",
+              bool(inst3._profiles) and getattr(inst3._profiles[0], "max_inline_mb", 0) == 30
+              and llm_proxy._inline_limit(inst3._profiles[0]) == 30,
+              str(getattr(inst3._profiles[0], "max_inline_mb", None) if inst3._profiles else None))
         check("manifest 版本 = 1.20.0",
               json.loads(open(os.path.join(ROOT, "manifest.json"), encoding="utf-8").read())["version"] == "1.20.0")
     finally:

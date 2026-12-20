@@ -111,7 +111,15 @@ class _Requester:
                         raise BiliError(f"Range 分片大小不符 {got} != {e - s + 1}")
                     return p
 
-                paths = await asyncio.gather(*[_one(i) for i in range(n)])
+                tasks = [asyncio.ensure_future(_one(i)) for i in range(n)]
+                try:
+                    paths = await asyncio.gather(*tasks)
+                except BaseException:
+                    for t in tasks:                      # 一片失败 → 取消其余分片，避免残留写入
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
 
                 def _concat():
                     with open(tmp, "wb") as out:

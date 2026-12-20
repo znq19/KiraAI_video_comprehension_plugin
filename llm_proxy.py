@@ -75,7 +75,7 @@ class ModelProfile:
     __slots__ = (
         "enabled", "group", "name", "api_base", "api_key",
         "mode", "priority", "max_video_sec", "label", "native_audio",
-        "extra_headers", "extra_body", "max_tokens",
+        "extra_headers", "extra_body", "max_tokens", "max_inline_mb",
     )
 
     def __init__(self, group: int, enabled: bool, name: str,
@@ -85,7 +85,8 @@ class ModelProfile:
                  native_audio: bool = False,
                  extra_headers: dict | None = None,
                  extra_body: dict | None = None,
-                 max_tokens: int = 4096):
+                 max_tokens: int = 4096,
+                 max_inline_mb: float = NATIVE_MAX_MB):
         self.enabled = enabled
         self.group = group
         self.name = name
@@ -105,6 +106,11 @@ class ModelProfile:
             self.max_tokens = max(256, int(max_tokens or 4096))
         except (TypeError, ValueError):
             self.max_tokens = 4096
+        # 内联(base64)上限 MB —— 由插件配置 native_base64_max_mb 覆盖（_load_cfg 里回填）
+        try:
+            self.max_inline_mb = float(max_inline_mb or NATIVE_MAX_MB)
+        except (TypeError, ValueError):
+            self.max_inline_mb = float(NATIVE_MAX_MB)
 
     @classmethod
     def from_cfg(cls, cfg: dict, group: int):
@@ -321,21 +327,32 @@ def _gemini_base(profile) -> str:
 
 
 def _gemini_url(profile) -> str:
-    return f"{_gemini_base(profile)}/models/{urllib.parse.quote(profile.name or '', safe='/')}:generateContent"
+    name = getattr(profile, "name", "") or ""
+    return f"{_gemini_base(profile)}/models/{urllib.parse.quote(name, safe='/')}:generateContent"
 
 
 # ══════════════════════════════════════════════════════════════
 #  调用实现
 # ══════════════════════════════════════════════════════════════
 
+def _inline_limit(profile) -> float:
+    """该模型组的内联上限（MB）：优先 profile.max_inline_mb（来自插件配置），否则默认 20。"""
+    try:
+        v = float(getattr(profile, "max_inline_mb", 0) or 0)
+    except (TypeError, ValueError):
+        v = 0
+    return v if v > 0 else float(NATIVE_MAX_MB)
+
+
 async def _gemini_native_call(profile, video_path: str, question: str,
                               default_prompt: str) -> tuple[str, int | None]:
     """Gemini 原生 generateContent（inline_data 视频）。返回 (文本, promptTokenCount)。"""
     import httpx
     size_mb = os.path.getsize(video_path) / (1024 * 1024)
-    if size_mb > NATIVE_MAX_MB:
+    lim = _inline_limit(profile)
+    if size_mb > lim:
         raise RuntimeError(
-            f"视频 {size_mb:.1f}MB 超过 Gemini 内联上限 {NATIVE_MAX_MB}MB，已改用帧模式"
+            f"视频 {size_mb:.1f}MB 超过 Gemini 内联上限 {lim:.0f}MB，已改用帧模式"
         )
     b64 = await asyncio.to_thread(_encode_media_file, video_path)
     url = _gemini_url(profile)
@@ -389,9 +406,10 @@ async def _openai_native_call(profile, video_path: str, question: str,
         url = video_url
     else:
         size_mb = os.path.getsize(video_path) / (1024 * 1024)
-        if size_mb > NATIVE_MAX_MB:
+        lim = _inline_limit(profile)
+        if size_mb > lim:
             raise RuntimeError(
-                f"视频 {size_mb:.1f}MB 超过原生模式上限 {NATIVE_MAX_MB}MB（base64 后约 ×1.33），已改用帧模式"
+                f"视频 {size_mb:.1f}MB 超过原生模式上限 {lim:.0f}MB（base64 后约 ×1.33），已改用帧模式"
             )
         b64 = await asyncio.to_thread(_encode_media_file, video_path)
         url = f"data:video/mp4;base64,{b64}"

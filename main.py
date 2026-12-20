@@ -448,6 +448,11 @@ class VideoComprehensionPlugin(BasePlugin):
             self.native_base64_max_mb = max(1, int(raw_b64 or 20))
         except (TypeError, ValueError):
             self.native_base64_max_mb = 20
+        for _p in self._profiles:          # 把内联上限回填给模型组（llm_proxy 用）
+            try:
+                _p.max_inline_mb = float(self.native_base64_max_mb)
+            except Exception:
+                pass
         self.upload_timeout = int(us.get("upload_timeout_sec", 300))
         self.upload_keep_name = bool(us.get("upload_keep_name", True))
         self.upload_use_proxy = bool(us.get("upload_use_proxy", False))
@@ -2727,11 +2732,19 @@ class VideoComprehensionPlugin(BasePlugin):
                 txt = (r.get("text") or "").strip()
                 return [{"start": round(s, 3), "end": round(e, 3), "text": txt}] if txt else []
 
+        tasks = [asyncio.ensure_future(_one(i, s, e)) for i, (s, e) in enumerate(bounds)]
         try:
-            parts = await asyncio.gather(*[_one(i, s, e) for i, (s, e) in enumerate(bounds)])
+            parts = await asyncio.gather(*tasks)
         except asyncio.CancelledError:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
             raise
         except Exception as ex:
+            for t in tasks:                        # 一块失败 → 取消其余，避免残留写入
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             logger.info("[VC] 分段转写失败，回退整段识别: %s", ex)
             return None
         segs = [x for part in parts for x in part]
@@ -2807,9 +2820,10 @@ class VideoComprehensionPlugin(BasePlugin):
             if self.audio_chunk_parallel and self.audio_chunk_sec > 0 \
                     and total >= max(30.0, float(self.audio_chunk_sec) * 2):
                 chunked = await self._transcribe_chunked(wav, total, speech, work)
-            if chunked:
-                segs = normalize_segments_by_duration(chunked, total)
-                native = True
+            if chunked is not None:
+                # 分段成功（含「全是静音/无文字」→ []）：不再重复整段识别
+                segs = normalize_segments_by_duration(chunked, total) if chunked else []
+                native = bool(segs)
                 source = "chunked"
             else:
                 result = await asr_transcribe(wav, self.audio_base_url, self.audio_api_key,
@@ -4439,6 +4453,10 @@ class VideoComprehensionPlugin(BasePlugin):
             result = await media_task
         except BaseException:
             tr_task.cancel()
+            try:
+                await tr_task
+            except (asyncio.CancelledError, Exception):
+                pass
             raise
         tr = await tr_task
 
@@ -4451,7 +4469,9 @@ class VideoComprehensionPlugin(BasePlugin):
         sess.file_size_mb = result.get("file_size_mb", 0); sess.compressed_size_mb = result.get("compressed_size_mb", 0)
         sess.bvid = bvid if is_bili else ""
         sess.cid = _cid()
-        sess.transcript_ref = "" if is_bili else surl
+        # 转写复用的文件：本地文件直接用；URL 来源（已下载到 work）用 compressed_path
+        sess.transcript_ref = "" if is_bili else (
+            surl if os.path.isfile(surl) else (result.get("compressed_path") or surl))
 
         real_segs = [(s, e) for s, e in (result.get("segments") or [])]
         tr = tr or {}
