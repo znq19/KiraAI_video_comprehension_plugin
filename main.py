@@ -3709,11 +3709,8 @@ class VideoComprehensionPlugin(BasePlugin):
         if session_id:
             sess = self._get_by_session_id(session_id)
             if not sess: return f"⚠️ session_id={session_id} 不存在"
-            # 会话归属：session_id 只在创建它的那个聊天里有效（防跨会话串用/串上下文）
-            _owner = getattr(sess, "sid", "") or ""
-            if _owner and _owner != sid:
-                return (f"⚠️ session_id={session_id} 不属于当前会话"
-                        f"（请回到创建它的那个聊天里追问）")
+            # 不按聊天限制归属：KiraAI 的跨会话（KSM 会话合并/跨窗口路由）与子代理
+            # 都可能带着别的 sid 来追问；只要 session_id 全局唯一（源内容 md5 前 12 位）即可。
             self._register_session(sess, sid)
             if question and need_frames:
                 # 追问 + 额外补帧：这里的 segs 只是「补帧的范围」（不是新的时间段分析）

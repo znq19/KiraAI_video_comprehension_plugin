@@ -842,8 +842,9 @@ async def session_followup_checks(root):
             self.session = types.SimpleNamespace(sid="qq:dm:other")
             self.adapter = types.SimpleNamespace(name="qq", platform="QQ")
             self.message = types.SimpleNamespace(message_id="m", chain=[])
-    rr = await inst._tool_analyze(_OtherEv(), session_id="sj", question="串问")
-    check("跨会话用 session_id 被拒（不会串）", "不属于当前会话" in rr, rr[:120])
+    rr = await inst._tool_analyze(_OtherEv(), session_id="sj", question="跨会话追问")
+    check("跨会话/子代理用 session_id 可用（只要求 id 唯一，不按聊天限制）",
+          "不属于当前会话" not in rr and ("答复" in rr or "🤖" in rr), rr[:120])
 
 
 # ── H. 配置默认值 / schema 对齐 ──────────────────────────────
