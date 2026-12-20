@@ -226,6 +226,16 @@ def _is_transient_error(e: Exception) -> bool:
                                   "timed out", "timeout"))
 
 
+def _check_http_transient(r) -> None:
+    """429/5xx → 抛带 status_code 的 NativeCallError，让 _with_retry 退避重试。"""
+    try:
+        code = int(getattr(r, "status_code", 0) or 0)
+    except (TypeError, ValueError):
+        return
+    if code == 429 or code >= 500:
+        raise NativeCallError(f"HTTP {code}: {str(getattr(r, 'text', ''))[:160]}", code)
+
+
 async def _with_retry(fn, attempts: int = 3, base_delay: float = 1.0):
     """执行 fn；对瞬时错误最多重试 attempts 次（退避 1s、2s…）。"""
     last = None
@@ -363,8 +373,10 @@ async def _gemini_native_call(profile, video_path: str, question: str,
 
     async def _post():
         async with httpx.AsyncClient(timeout=300) as c:
-            return await c.post(url, json={**payload, **(profile.extra_body or {})},
-                                headers=headers)
+            r = await c.post(url, json={**payload, **(profile.extra_body or {})},
+                             headers=headers)
+        _check_http_transient(r)
+        return r
 
     r = await _with_retry(_post)
     if r.status_code != 200:
@@ -507,8 +519,10 @@ async def _gemini_audio_call(profile: ModelProfile, audio_path: str,
 
     async def _post():
         async with httpx.AsyncClient(timeout=300) as c:
-            return await c.post(url, json={**payload, **(profile.extra_body or {})},
-                                headers=headers)
+            r = await c.post(url, json={**payload, **(profile.extra_body or {})},
+                             headers=headers)
+        _check_http_transient(r)
+        return r
 
     r = await _with_retry(_post)
     if r.status_code != 200:
@@ -680,9 +694,11 @@ async def _gemini_chat_call(profile: ModelProfile, messages: list) -> str:
 
     async def _post():
         async with httpx.AsyncClient(timeout=300) as c:
-            return await c.post(_gemini_url(profile),
-                                json={**payload, **(profile.extra_body or {})},
-                                headers=headers)
+            r = await c.post(_gemini_url(profile),
+                             json={**payload, **(profile.extra_body or {})},
+                             headers=headers)
+        _check_http_transient(r)
+        return r
 
     r = await _with_retry(_post)
     if r.status_code != 200:
@@ -774,9 +790,11 @@ async def analyze_audio_chat(profile: ModelProfile, audio_path: str, messages: l
 
         async def _post():
             async with httpx.AsyncClient(timeout=300) as c:
-                return await c.post(_gemini_url(profile),
-                                    json={**payload, **(profile.extra_body or {})},
-                                    headers=headers)
+                r = await c.post(_gemini_url(profile),
+                                 json={**payload, **(profile.extra_body or {})},
+                                 headers=headers)
+            _check_http_transient(r)
+            return r
 
         r = await _with_retry(_post)
         if r.status_code != 200:

@@ -622,6 +622,17 @@ async def llm_checks(root):
     check("Gemini 原生 URL 归一化（/v1 → /v1beta）",
           llm_proxy._gemini_url(prof).startswith("https://relay.example/v1beta/models/"), llm_proxy._gemini_url(prof))
 
+    class _FakeResp:
+        status_code = 429
+        text = "rate limited"
+
+    _raised = False
+    try:
+        llm_proxy._check_http_transient(_FakeResp())
+    except Exception as _e:
+        _raised = getattr(_e, "status_code", None) == 429 and llm_proxy._is_transient_error(_e)
+    check("Gemini HTTP 429/5xx → 抛可重试错误（_with_retry 会退避重试）", _raised)
+
     # 官方 Gemini 端点：多轮追问走原生 generateContent（OpenAI 兼容层不吃 video_url）
     contents = llm_proxy._to_gemini_contents([
         {"role": "user", "content": [
