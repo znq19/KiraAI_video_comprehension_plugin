@@ -3338,8 +3338,9 @@ class VideoComprehensionPlugin(BasePlugin):
                     quality=q, parallel_parts=self.bili_download_parallel_parts)
         except Exception as e: return f"⚠️ 下载失败：{e}"
         # 预取转写（字幕/ASR）：让转写与「LLM 读消息 → 决定分析」的回合重叠
+        # （与 QQ 视频的 _cache_then_transcribe 同口径：auto_cache_video 关闭就不预取）
         try:
-            if self.audio_enabled and self._any_group_needs_stt():
+            if self.auto_cache_video and self.audio_enabled and self._any_group_needs_stt():
                 self._start_transcript_task(path, bvid=bvid,
                                             cid=int((info or {}).get("cid") or 0))
         except Exception as e:
@@ -4873,11 +4874,13 @@ class VideoComprehensionPlugin(BasePlugin):
                                         and os.path.isfile(sess.compressed_path)) else ""
         if not path and getattr(sess, "bvid", ""):
             try:
-                path, _inf = await download_bili_video(
-                    sess.bvid, self.bili_cache_dir, cookie=self.bili_cookie,
-                    timeout=self.dl_timeout, max_seconds=self.max_duration,
-                    quality=self.bili_download_quality,
-                    parallel_parts=self.bili_download_parallel_parts)
+                # 与 _vision / _send_video_by_bvid 共用同一把 BV 锁（防并发写同一缓存文件）
+                async with self._session_lock(f"bili:{sess.bvid}"):
+                    path, _inf = await download_bili_video(
+                        sess.bvid, self.bili_cache_dir, cookie=self.bili_cookie,
+                        timeout=self.dl_timeout, max_seconds=self.max_duration,
+                        quality=self.bili_download_quality,
+                        parallel_parts=self.bili_download_parallel_parts)
             except Exception as e:
                 logger.info("[VC] 追问补算拼图：重新下载失败 %s", e)
                 return False

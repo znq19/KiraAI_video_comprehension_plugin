@@ -698,6 +698,7 @@ async def detect_speech_ranges(audio_path: str, noise_db: float = -35.0,
     """
     cmd = [
         "ffmpeg", "-i", audio_path,
+        "-vn",                      # 只处理音频（传入视频文件时不白解码画面）
         "-af", f"silencedetect=noise={noise_db}dB:d={min_silence}",
         "-f", "null", "-",
     ]
@@ -809,6 +810,7 @@ async def slice_audio_precise(audio_path: str, out_path: str, start: float, end:
         "-ss", f"{max(0.0, float(start)):.3f}",
         "-t", f"{dur:.3f}",
         "-i", audio_path,
+        "-vn",
         "-ac", "1", "-ar", str(sample_rate),
         "-c:a", "pcm_s16le",
         out_path,
