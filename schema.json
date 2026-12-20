@@ -859,7 +859,7 @@
         "type": "integer",
         "name": "分段长度(秒)",
         "default": 60,
-        "minimum": 15,
+        "minimum": 0,
         "maximum": 600,
         "hint": "每块目标时长（实际切点会吸附到附近静音段中点）；0=关闭分段"
       }
