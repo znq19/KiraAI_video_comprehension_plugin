@@ -4528,6 +4528,14 @@ class VideoComprehensionPlugin(BasePlugin):
                 sess.first_media_mode = "upload"
             else:
                 sess.first_media_mode = "base64"
+        # 首轮就指定了片段（不是全片）：当轮发的媒体是「该段拼图」，重放按 frames 走
+        try:
+            if real_segs and not (len(real_segs) == 1 and real_segs[0][0] <= 0.5
+                                  and real_segs[0][1] >= float(result.get("duration") or 0) - 0.5):
+                if sess.grids_base64:
+                    sess.first_media_kind = "frames"; sess.first_media_mode = "frames"
+        except Exception:
+            pass
         sess.model_tag = profile.label or str(profile.group)   # 记住，供追问沿用
         if host_url:
             sess.host_url = host_url
