@@ -93,13 +93,16 @@ async def main():
         inst._sessions[sess_id].grids_base64 = ["data:image/jpeg;base64,AAAA"]
         inst._sessions[sess_id].duration = 754.0
 
-    async def fake_frames(profile, grids, meta, ctx, doc):
+    seen_msgs = []
+
+    async def fake_chat(profile, messages):
+        seen_msgs.append(messages)
         await asyncio.sleep(0.05)
         return "那段是在讲 4.3 的卡池安排……"
     import llm_proxy
-    llm_proxy.analyze_frames = fake_frames
+    llm_proxy.analyze_chat = fake_chat
     inst.__class__.__module__  # noqa
-    main_mod.analyze_frames = fake_frames
+    main_mod.analyze_chat = fake_chat
 
     t0 = time.time()
     ret2 = await inst._tool_analyze(ev, session_id=sess_id, question="5:10 那段再讲讲")
@@ -109,6 +112,16 @@ async def main():
     print("  " + ret2.replace("\n", "\n  "))
     sc.check("E2E 追问同步返回（<1s）", dt2 < 1.0, f"{dt2*1000:.1f}ms")
     sc.check("E2E 追问结果直接给出", "卡池安排" in ret2)
+    _m = seen_msgs[-1] if seen_msgs else []
+    sc.check("E2E 追问是会话级 messages（首轮带媒体 + 结论 + 本次问题）",
+             len(_m) >= 3 and _m[0].get("role") == "user"
+             and isinstance(_m[0].get("content"), list)
+             and any(p.get("type") == "image_url" for p in _m[0]["content"])
+             and _m[1].get("role") == "assistant"
+             and _m[-1].get("role") == "user" and _m[-1].get("content") == "5:10 那段再讲讲",
+             str(_m)[:200])
+    sc.check("E2E 默认追问不做额外补帧（最后一条 user 是纯文本）",
+             isinstance(_m[-1].get("content"), str) if _m else False, str(_m)[-1:])
     sc.check("E2E 追问不发通告", len(notices) == 1, f"n={len(notices)}")
 
     print("\n── ④ 重复调用防护 ──")

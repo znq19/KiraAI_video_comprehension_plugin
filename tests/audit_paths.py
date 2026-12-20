@@ -1,4 +1,18 @@
 """审计测试：找矛盾与边界 bug（不打网络）"""
+async def _wait_idle(inst, timeout=6.0):
+    """轮询等所有分析任务结束（避免慢机器上固定 sleep 的竞态）。"""
+    import time as _t
+    end = _t.monotonic() + timeout
+    while _t.monotonic() < end:
+        try:
+            if not any(t.state in ("queued", "running") for t in inst._tasks.values()):
+                return True
+        except Exception:
+            pass
+        await asyncio.sleep(0.05)
+    return False
+
+
 import asyncio
 import os
 import sys
@@ -241,14 +255,14 @@ async def audit_dup_guard():
     r1 = await inst._tool_analyze(ev, bvid="BV1GJ411x7h7")
     r2 = await inst._tool_analyze(ev, bvid="BV1GJ411x7h7")
     issue("已在看" in r2 or "已在后台进行中" in r2, "同一视频重复调用被拦下", repr(r2[:120]))
-    await asyncio.sleep(1.4)
+    await _wait_idle(inst, 6.0)
 
     # 完成后应能重新分析（不误拦）
     inst._sessions.clear()
     inst._sid_sessions.clear()
     r3 = await inst._tool_analyze(ev, bvid="BV1GJ411x7h7")
     issue("已开始分析" in r3 or "已排队" in r3, "完成后可重新分析（不误拦）", repr(r3[:100]))
-    await asyncio.sleep(1.4)
+    await _wait_idle(inst, 6.0)
     sc.shutil.rmtree(tmp, ignore_errors=True)
 
 

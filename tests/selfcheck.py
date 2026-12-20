@@ -214,7 +214,7 @@ def static_checks():
     check("审计：_submit_or_run 参数不残留到 **kw（防 TypeError）",
           "for _k in (\"segs\", \"segments\", \"question\"" in main_code)
     check("审计：抽帧区间调用参数与签名一致（避免 TypeError）",
-          re.search(r"await _extract_range\(\s*video_path,\s*out_dir,\s*all_frames,\s*s,\s*e,\s*n,\s*scene_threshold,\s*si\)",
+          re.search(r"await _extract_range\(\s*video_path,\s*out_dir,\s*all_frames,\s*s,\s*e,\s*n,\s*scene_threshold,\s*si,\s*scene_times=scene_ts\)",
                     read("video_processor.py")) is not None)
     check("审计：任务/通告/锁 三张表都有清理（无泄漏）",
           "_prune_tasks" in main_code and "flushing.discard(sid)" in main_code

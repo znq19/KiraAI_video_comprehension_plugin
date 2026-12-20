@@ -1,7 +1,9 @@
 """
 语音转写 —— 走 OpenAI 兼容的 `/audio/transcriptions`。
 
-设计目标是**尽量不切块**：
+本模块负责「单次」调用与返回时间轴解析（设计目标是尽量不切块）；
+v1.20.0 起长音频的分段并发由 main 的 `_transcribe_chunked` 负责（默认开）。
+解析策略：
   1) 先带 `response_format=verbose_json` + `timestamp_granularities[]`
      请求原生时间戳（Whisper 系 / Groq / 本地 faster-whisper 都支持）
   2) 服务不支持就降级为纯文本（如硅基流动 SenseVoice —— 只返回 text）

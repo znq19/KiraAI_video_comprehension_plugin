@@ -6,7 +6,7 @@
   第二级：I帧（关键帧）— 编码层面最清晰的帧，补充场景变化未覆盖的
   第三级：均匀抽帧 — 时序兜底，保证时间全覆盖
 
-标注：每帧左上角标注 时间戳 + 帧类型[I/P/B] + 帧序号
+标注：每帧左上角标注 时间戳 + 帧类型（[I]关键帧 / [S]场景切换 / [P]） + 帧序号
 拼图：按时间顺序排列，每张不超过 max_frames_per_grid 帧
 """
 from __future__ import annotations
@@ -266,7 +266,22 @@ def _scan_all_frames_sync(video_path: str) -> list:
 
 
 async def _scan_all_frames(video_path: str) -> list:
-    """可取消的全帧扫描，时间戳回退顺序与旧实现一致。"""
+    """关键帧（I 帧）时间戳扫描。
+
+    用 `-skip_frame nokey` 只解码关键帧：6 分钟视频 0.36s（旧的全帧扫描 6.8–10s）。
+    拿不到任何关键帧时回退旧的全帧扫描（保持兼容）。
+    """
+    cmd = ["ffprobe", "-v", "quiet", "-select_streams", "v:0",
+           "-skip_frame", "nokey",
+           "-show_entries", "frame=best_effort_timestamp_time,pict_type",
+           "-of", "csv=p=0", video_path]
+    try:
+        r = await run_subprocess(cmd, timeout=120)
+        frames = _parse_frames_csv(r.stdout) if r.returncode == 0 else []
+        if frames:
+            return frames
+    except Exception:
+        pass
     for entries in ("best_effort_timestamp_time,pict_type", "pts_time,pict_type",
                     "pkt_pts_time,pict_type"):
         cmd = ["ffprobe", "-v", "quiet", "-select_streams", "v:0",
@@ -281,120 +296,138 @@ async def _scan_all_frames(video_path: str) -> list:
     return []
 
 
-def _calc_scene_scores(frames, span: float, scene_threshold: float):
-    """启发式场景检测：I 帧且与前帧间隔异常（远超平均间隔）→ 判为镜头切换。
+async def detect_scenes(video_path: str, threshold: float = 0.3,
+                        timeout: int = 300) -> list:
+    """真·场景切换检测（ffmpeg scene score）→ [(timestamp, score), ...]。
 
-    scene_threshold 越大越敏感（越容易判定为场景变化）。
-    span 为该批帧覆盖的时长（用于估算平均帧间隔）。
+    旧启发式（I 帧间隔突变）在恒定帧率视频上恒为 0（实测 6 分钟视频 0 个场景）。
+    这里用 ffmpeg 的解码级 scene score（`select='gt(scene,阈值)'` + metadata），
+    6 分钟 360p 视频约 4.2s、可检出上百个真实切换点。
     """
-    scored = []
-    for i, (ts, ft, _) in enumerate(frames):
-        if i == 0:
-            scored.append((ts, ft, 0.0))
-            continue
-        gap = ts - frames[i - 1][0]
-        avg_gap = max(span / len(frames), 0.02)
-        # 敏感度 0.1 → 阈值 2.8×平均间隔；0.8 → 阈值 1.4×平均间隔
-        factor = 1.0 + 2.0 * (1.0 - scene_threshold)
-        if ft == "I" and gap > avg_gap * factor:
-            scene_score = min(gap / avg_gap * 0.1, 1.0)
-        else:
-            scene_score = 0.0
-        scored.append((ts, ft, scene_score))
-    return scored
+    try:
+        th = max(0.01, min(0.95, float(threshold)))
+    except (TypeError, ValueError):
+        th = 0.3
+    cmd = ["ffmpeg", "-hide_banner", "-nostats", "-i", video_path, "-an",
+           "-vf", f"select='gt(scene,{th})',metadata=print:file=-",
+           "-f", "null", "-"]
+    try:
+        r = await run_subprocess(cmd, timeout=timeout)
+    except Exception:
+        return []
+    out = r.stdout or ""
+    scenes = []
+    cur_ts = None
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("frame:"):
+            m = re.search(r"pts_time:([\d.]+)", line)
+            cur_ts = float(m.group(1)) if m else None
+        elif line.startswith("lavfi.scene_score=") and cur_ts is not None:
+            try:
+                scenes.append((cur_ts, float(line.split("=", 1)[1])))
+            except ValueError:
+                pass
+            cur_ts = None
+    scenes.sort(key=lambda x: x[0])
+    return scenes
+
+
+def _even_pick(seq, k):
+    """从有序序列中均匀取 k 个（保序去重）。"""
+    if k <= 0 or not seq:
+        return []
+    if len(seq) <= k:
+        return list(seq)
+    if k == 1:
+        return [seq[len(seq) // 2]]
+    step = (len(seq) - 1) / (k - 1)
+    return list(dict.fromkeys(seq[int(round(i * step))] for i in range(k)))
+
+
+def _pick_frame_times(seg_start: float, seg_end: float, n_frames: int,
+                      iframe_ts: list, scene_ts: list) -> list:
+    """三级选帧（确定性，纯 Python）：场景变化帧 → I 帧 → 均匀补帧。
+
+    返回 [(timestamp, frame_type, source)]，按时间升序、数量 ≤ n_frames。
+    - 场景帧最多占 1/3（`_even_pick` 均匀抽样，避免全挤在开头）
+    - I 帧最多补到 2/3
+    - 剩余用均匀时间点补齐（直接取时间点，不再 O(n) 找最近帧）
+    """
+    span = max(float(seg_end) - float(seg_start), 0.001)
+    n_frames = max(1, int(n_frames))
+    min_gap = max(0.05, min(0.3, span / max(n_frames * 2, 1)))
+    picked = []
+
+    def _add(ts, ftype, src):
+        ts = float(ts)
+        if ts < seg_start - 1e-6 or ts > seg_end + 1e-6:
+            return False
+        if any(abs(ts - p[0]) < min_gap for p in picked):
+            return False
+        picked.append((ts, ftype, src))
+        return True
+
+    sc = [float(t) for t in (scene_ts or []) if seg_start <= float(t) <= seg_end]
+    for ts in _even_pick(sc, max(1, n_frames // 3)):
+        _add(ts, "S", "scene")
+
+    ifr = [float(t) for t in (iframe_ts or []) if seg_start <= float(t) <= seg_end]
+    room = n_frames * 2 // 3 - len(picked)
+    for ts in _even_pick(ifr, max(0, room)):
+        _add(ts, "I", "ifr")
+
+    need = n_frames - len(picked)
+    if need > 0:
+        interval = span / (need + 1)
+        for k in range(1, need + 1):
+            _add(seg_start + k * interval, "P", "uniform")
+
+    # 仍不足（均匀点与已选帧撞了 min_gap）→ 换偏移再补一轮
+    if len(picked) < n_frames:
+        for k in range(n_frames):
+            if len(picked) >= n_frames:
+                break
+            _add(seg_start + span * (k + 0.5) / n_frames, "P", "uniform")
+
+    picked.sort(key=lambda x: x[0])
+    return picked[:n_frames]
 
 
 async def _extract_range(video_path: str, out_dir: str, all_frames: list,
                          seg_start: float, seg_end: float, n_frames: int,
-                         scene_threshold: float, seg_idx: int = 0) -> list:
-    """在指定区间三级抽帧；每个 ffmpeg 都能在取消/超时时被真正终止。"""
-    seg_frames = await asyncio.to_thread(
-        lambda: [f for f in all_frames if seg_start <= f[0] <= seg_end])
-    if not seg_frames:
-        seg_frames = [(seg_start, "P", 0.0), (seg_end, "P", 0.0)]
-    seg_span = max(seg_end - seg_start, 0.001)
-    scored_frames = await asyncio.to_thread(
-        _calc_scene_scores, seg_frames, seg_span, scene_threshold)
+                         scene_threshold: float, seg_idx: int = 0,
+                         scene_times: list = None, concurrency: int = 6) -> list:
+    """在指定区间三级抽帧；每个 ffmpeg 都能在取消/超时时被真正终止。
 
-    selected = set()
-    result = []
+    先同步决定时间点（`_pick_frame_times`），再并发抽取（信号量限流）。
+    """
+    iframe_ts = [float(f[0]) for f in (all_frames or [])
+                 if seg_start <= float(f[0]) <= seg_end]
+    picks = _pick_frame_times(seg_start, seg_end, n_frames, iframe_ts, scene_times or [])
+    if not picks:
+        return []
     prefix = f"s{seg_idx}"
-    min_gap = max(0.05, min(0.3, seg_span / max(n_frames * 2, 1)))
+    sem = asyncio.Semaphore(max(1, int(concurrency or 1)))
 
-    async def _extract_one(ts: float, ft: str, label: str, idx: int):
-        fname = f"{prefix}_{label}_{idx:04d}.jpg"
+    async def _one(i: int, ts: float, ft: str, src: str):
+        fname = f"{prefix}_{src}_{i:04d}.jpg"
         fpath = os.path.join(out_dir, fname)
-        cmd = ["ffmpeg", "-y", "-ss", str(ts), "-i", video_path,
-               "-vframes", "1", "-qscale:v", "3", "-an", fpath]
-        r = await run_subprocess(cmd, timeout=60)
+        async with sem:
+            r = await run_subprocess(
+                ["ffmpeg", "-y", "-ss", str(ts), "-i", video_path,
+                 "-vframes", "1", "-qscale:v", "3", "-an", fpath], timeout=60)
         if r.returncode != 0 or not os.path.isfile(fpath) or os.path.getsize(fpath) == 0:
             return None
         return {"path": fpath, "timestamp": ts, "frame_type": ft,
-                "frame_idx": idx, "segment": seg_idx}
+                "frame_idx": i, "segment": seg_idx, "source": src}
 
-    async def _safe_extract(ts: float, ft: str, label: str, idx: int):
-        for e in selected:
-            if abs(e - ts) < min_gap:
-                return None
-        got = await _extract_one(ts, ft, label, idx)
-        if got:
-            selected.add(round(ts, 2))
-        return got
-
-    scene_ts_list = [(ts, ft) for ts, ft, sc in scored_frames if sc > 0.001]
-    max_scene = max(1, n_frames // 3)
-    picked = 0
-    for ts, ft in scene_ts_list[:max_scene]:
-        r = await _safe_extract(ts, ft, "sc", picked)
-        if r:
-            r["_source"] = "scene"
-            result.append(r)
-            picked += 1
-
-    i_frame_ts = [ts for i, (ts, ft, sc) in enumerate(scored_frames)
-                  if ft == "I" and i % 12 == 0]
-    need = n_frames // 2 - len(result)
-    step = max(1, len(i_frame_ts) // max(need, 1)) if i_frame_ts else 1
-    for j in range(0, len(i_frame_ts), step):
-        if len(result) >= n_frames * 2 // 3:
-            break
-        r = await _safe_extract(i_frame_ts[j], "I", "i", len(result))
-        if r:
-            r["_source"] = "ifr"
-            result.append(r)
-
-    need_uniform = n_frames - len(result)
-    if need_uniform > 0:
-        interval = seg_span / (need_uniform + 1)
-
-        def _nearest(ts):
-            # 保留旧算法的边界初值，确保异步重构前后选帧逐帧一致。
-            best_ts, best_gap = ts, 999.0
-            for fts, _fft, _ in scored_frames:
-                gap = abs(fts - ts)
-                if gap < best_gap:
-                    best_gap, best_ts = gap, fts
-            return best_ts
-
-        for k in range(1, need_uniform + 1):
-            ts = seg_start + k * interval
-            best_ts = await asyncio.to_thread(_nearest, ts)
-            r = await _safe_extract(best_ts, "P", "u", len(result))
-            if r:
-                r["_source"] = "uniform"
-                result.append(r)
-
+    got = await asyncio.gather(*[_one(i, ts, ft, src)
+                                 for i, (ts, ft, src) in enumerate(picks)])
+    result = [g for g in got if g]
     result.sort(key=lambda x: x["timestamp"])
-    while len(result) > n_frames:
-        discard_idx = None
-        for i in range(1, len(result) - 1):
-            if result[i].get("_source") == "uniform":
-                discard_idx = i
-                break
-        result.pop(discard_idx if discard_idx is not None else len(result) // 2)
-
-    for r in result:
-        r["source"] = r.pop("_source", "")
+    for i, g in enumerate(result):
+        g["frame_idx"] = i
     return result
 
 
@@ -430,12 +463,14 @@ async def extract_frames(
     scene_threshold: float = 0.3,
     segments=None,
     out_dir: str | None = None,
+    scene_detect: bool = True,
 ) -> list:
     """三级抽帧策略，返回 [{path, timestamp, frame_type, frame_idx, segment}, ...]
 
     segments: None/[] = 全片；[[start_sec, end_sec], ...] = 只抽这些区间。
     out_dir 由流水线传入时，调用方负责 finally 清理；默认自建目录则兼容
     旧的独立调用方式，并在失败、早退或没有有效帧路径时自行清理。
+    scene_detect: 用 ffmpeg scene score 做真·场景变化检测（默认开）。
     """
     owns_out_dir = out_dir is None
     if owns_out_dir:
@@ -461,17 +496,17 @@ async def extract_frames(
         if duration <= 0:
             return []
 
-        all_frames = await _scan_all_frames(video_path)
-        if not all_frames:
-            # 不再制造空路径灰色假帧。ffprobe 扫描失败时，按真实时长生成
-            # 均匀时间点，让 ffmpeg 实际抽帧；失败则由上层明确报错。
-            fallback_segs = normalize_segments(segments, duration)
-            n_fallback = len(fallback_segs)
-            for s, e in fallback_segs:
-                count = max(2, segment_frame_budget(e - s, n_fallback, target_frames))
-                for i in range(count):
-                    ts = s + (e - s) * i / (count - 1)
-                    all_frames.append((ts, "P", 0.0))
+        # 关键帧扫描（0.36s）与场景检测（~4s）互不依赖 → 并发
+        async def _scenes():
+            if not scene_detect:
+                return []
+            try:
+                return await detect_scenes(video_path, scene_threshold)
+            except Exception:
+                return []
+
+        all_frames, scenes = await asyncio.gather(_scan_all_frames(video_path), _scenes())
+        scene_ts = [t for t, _s in (scenes or [])]
 
         segs = normalize_segments(segments, duration)
         n_seg = len(segs)
@@ -479,7 +514,8 @@ async def extract_frames(
         for si, (s, e) in enumerate(segs):
             n = segment_frame_budget(e - s, n_seg, target_frames)
             part = await _extract_range(
-                video_path, out_dir, all_frames, s, e, n, scene_threshold, si)
+                video_path, out_dir, all_frames, s, e, n, scene_threshold, si,
+                scene_times=scene_ts)
             result.extend(part)
         # 独立调用仍保留旧契约：有效 JPEG 交给调用方使用，不能提前删除。
         keep_for_caller = owns_out_dir and any(f.get("path") for f in result)
@@ -662,6 +698,7 @@ async def detect_speech_ranges(audio_path: str, noise_db: float = -35.0,
     """
     cmd = [
         "ffmpeg", "-i", audio_path,
+        "-vn",                      # 只处理音频（传入视频文件时不白解码画面）
         "-af", f"silencedetect=noise={noise_db}dB:d={min_silence}",
         "-f", "null", "-",
     ]
@@ -754,6 +791,30 @@ async def slice_audio(audio_path: str, out_path: str, start: float, end: float,
         out_path,
     ]
 
+    r = await run_subprocess(cmd, timeout=timeout)
+    if r.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+        raise RuntimeError(f"音频切块失败: {(r.stderr or '')[:200]}")
+    return out_path
+
+
+async def slice_audio_precise(audio_path: str, out_path: str, start: float, end: float,
+                              sample_rate: int = 16000, timeout: int = 120) -> str:
+    """按时间区间精确切一段音频（重编码 16k 单声道 wav；分段并发 ASR 用）。
+
+    与 slice_audio（-c copy，切点不精确）的区别：这里重编码，起点/终点精确到毫秒，
+    各段拼起来的时间轴可直接加偏移还原。
+    """
+    dur = max(0.05, float(end) - float(start))
+    cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-ss", f"{max(0.0, float(start)):.3f}",
+        "-t", f"{dur:.3f}",
+        "-i", audio_path,
+        "-vn",
+        "-ac", "1", "-ar", str(sample_rate),
+        "-c:a", "pcm_s16le",
+        out_path,
+    ]
     r = await run_subprocess(cmd, timeout=timeout)
     if r.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
         raise RuntimeError(f"音频切块失败: {(r.stderr or '')[:200]}")
@@ -992,6 +1053,10 @@ async def process_video(
     skip_compress: bool = False,
     # 文件小于该值(MB)时也跳过压缩（上传模式：小文件保画质直接传）
     skip_compress_if_under_mb: float = 0,
+    # False = 不抽帧/不拼图（native 懒抽帧：降级或追问时再按需补）
+    make_grids: bool = True,
+    # 用 ffmpeg scene score 做真·场景变化检测
+    scene_detect: bool = True,
 ) -> dict:
     """完整流水线：下载→压缩→抽帧→标注→拼图
 
@@ -1083,6 +1148,28 @@ async def process_video(
         compressed_size_mb = os.path.getsize(compressed_path) / (1024 * 1024)
         compress_ratio = compressed_size_mb / file_size_mb if file_size_mb > 0 else 1
 
+        segs_all = normalize_segments(segments, duration)
+
+        # native 懒抽帧：跳过抽帧/拼图（降级或追问时再按需补），省 7~19s
+        if not make_grids:
+            return {
+                "status": "ok",
+                "duration": duration,
+                "width": width,
+                "height": height,
+                "file_size_mb": file_size_mb,
+                "compressed_path": compressed_path,
+                "compressed_size_mb": compressed_size_mb,
+                "compress_ratio": compress_ratio,
+                "grids_base64": [],
+                "grid_count": 0,
+                "scene_count": 0,
+                "total_frames": 0,
+                "timestamps": [],
+                "segments": [[s, e] for s, e in segs_all],
+                "elapsed_sec": time.time() - start,
+            }
+
         # 5. 抽帧（可指定区间）。JPEG 只用于本轮拼图，转 base64 后必须删除。
         frames_dir = tempfile.mkdtemp(prefix="vcf_")
         try:
@@ -1092,6 +1179,7 @@ async def process_video(
                 scene_threshold=scene_threshold,
                 segments=segments,
                 out_dir=frames_dir,
+                scene_detect=scene_detect,
             )
 
             # 统计真实场景变化帧数（此前误用 I 帧数量）

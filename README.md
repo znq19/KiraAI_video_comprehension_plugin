@@ -11,7 +11,7 @@ KiraAI 音视频理解插件：自动检测 QQ 视频与**纯音频**消息，�
 5. **三级抽帧** — 场景变化帧 → I 帧 → 均匀补帧，信息密度最大化
 6. **拼图 + 时间戳标注** — 每帧标注 `MM:SS.mmm [I/P] #N`，多帧合成拼图，按时间顺序排列
 7. **多模型路由** — 4 组独立配置（`frames` 与 `native` **严格隔离**，frames 组绝不会有 video_url），按优先级 + 时长自动选择；`native`（传视频）或 `frames`（传拼图）。**可以按名字指定**：「用 Agnes 抽帧分析」→ bot 传 `model="Agnes"` 即可
-8. **会话管理** — 首轮分析 + 后续追问（`session_id`），新视频自动切换会话；**模型粘性**（追问默认沿用首次分析用的模型组）
+8. **会话管理（真·会话级多模态）** — 首轮分析 + 后续追问（`session_id`）：追问就是把**首轮媒体**（native=视频 / frames=关键帧拼图）+ 首轮结论 + 历史问答 + 新问题作为 messages 再发一次（媒体始终在历史里，前缀稳定能命中厂商前缀缓存）；`need_frames=true` 可额外补某一段时间的帧；会话保留 30 分钟（`session_ttl_minutes`，追问续期）；`session_id` 全局唯一并**允许跨会话使用**（KSM 会话合并 / 跨窗口路由 / 子代理都能带同一个 id 追问）；**模型粘性**（追问默认沿用首次分析用的模型组）
 9. **时间段分析** — bot 可指定只看第 N~M 秒，支持一次多段（最多 5 段、每段 ≤300 秒）
 10. **B 站能力** — 链接自动下载发送（0 token）、搜索、AI 总结优先、按质量下载、html5 直链直传；**发送视频对 QQ / QQ 官方 / Telegram / Discord / 微信 / WebChat 等所有声明支持 `video` 的适配器开放**（B 站动态这类纯文本适配器会明确提示不支持）
 11. **纯音频理解（v1.19.0）** — 单独的音频（QQ 语音/音乐文件、Telegram 语音、本地 mp3 等）同样会被缓存并可交给**能听音频**的模型组分析：`native` 组走 `input_audio`（Gemini 走原生 `inline_data`），`frames` 组会被**硬拦截**（纯视觉模型不会收到音频）。音频用**独立的提示词**（不要求描述画面），时间段分析支持多段拼接，追问同样占并发槽。
@@ -36,26 +36,29 @@ KiraAI 音视频理解插件：自动检测 QQ 视频与**纯音频**消息，�
 
 - 字段为空 `{}` 或非法 JSON → 视作未配置（**不会因此报错**，只是不带）
 - 直接写 dict 或写 JSON 字符串都能识别
-- 这两个参数**不会覆盖** `model` / `messages` / `timeout` / `max_tokens` 这几个插件自己设置的字段（同名键以 extra_body 为准，所以别往这里写它们）
+- 这两个参数**不会覆盖** `model` / `messages` / `timeout` 这几个插件自己设置的字段（同名键以 extra_body 为准，所以别往这里写它们）
 - `frames` 与 `native` 两条调用路径都已带上
 
 ## 上传换公开链接（给 GLM 这类只吃 URL 的模型）
 
-智谱 GLM 官方示例里的 `video_url` 是**公网 URL**形式，base64 没有官方保证。开启后，native 模式会先把视频上传到文件中转服务，把返回的链接传给模型：
+智谱 GLM 官方示例里的 `video_url` 是**公网 URL**形式。v1.20.0 起 native 的传输顺序是：
 
 ```
-本地视频 → (单段则秒切) → 上传 → https://x0.at/xxxx.mp4 → 模型自行拉流
+≤ native_base64_max_mb(20MB)：base64 内联 → 公网直连（B站直链）→ 上传 URL → frames
+> 20MB：先压到 ≤20MB，再按上面顺序
 ```
 
-- **配置**：设置 → 视频上传 → `upload_enabled`（**默认开启**）、`upload_hosts`（默认 `litterbox` → `x0.at`，**前一个失败自动换下一个**）
-- **压缩策略**（`upload_compress_over_mb`，默认 **20MB**）：≤该值**不压缩**直接上传（保住画质、少一次转码）；超过才压到 720p 再传。设 `0` = 全程不压缩
+- 实测：同一视频 token 完全一致（URL / base64 都是 30015）；opencode 网关 body 上限约 32MB（≈24MB 视频），Gemini 官方内联上限 20MB → 20MB 已接近上限
+- **配置**：设置 → 视频上传 → `upload_enabled`（默认开启）、`upload_hosts`（默认只有 `litterbox`，**前一个失败自动换下一个**）
+- **上限**：`native_base64_max_mb`（默认 **20MB**）——≤该值优先 base64（最快）；超过才走直链/上传/压缩。旧配置的 `upload_compress_over_mb` 在未填新键时作为其兼容默认值
+- **上传防卡**：连接超时 6s、单 host 上限 60s、失败后熔断 10 分钟（不再每次白等）
 
 ### 上传源对比（实测）
 
 | 服务 | 上限 | 保留 | 匿名上传 | 国内可达（上传端） | HEAD |
 |------|------|------|---------|-----------------|------|
-| **litterbox.catbox.moe**（默认） | 1 GB | 1h / 12h / **24h** / 72h | ✅ | ✅ 46/49 | ✅ |
-| **x0.at**（备用） | 1024 MiB | 3~100 天 | ✅ | ✅ 33/33 | ❌ 404 |
+| **litterbox.catbox.moe**（默认，唯一默认源） | 1 GB | 1h / 12h / **24h** / 72h | ✅ | ✅ 46/49 | ✅ |
+| x0.at（v1.20.0 已移出默认） | 1024 MiB | 3~100 天 | ✅ | 实测直连/代理均失败 | ❌ 404 |
 | catbox.moe | 200 MB | **永久** | ❌ `Invalid uploader` | ❌ 0/47 | — |
 | 自建 filehost2 | 看配置 | 看配置 | ✅ | ✅ | 看配置 |
 
@@ -338,6 +341,16 @@ ASR 也支持自定义请求（同模型组那套用法）：
 
 返回值解析兼容面很宽：OpenAI 风格、阿里云风格、词级、纯文本、甚至裸字符串；时间单位（秒/毫秒）按字段名判断，再用音频实际时长做兜底校正。
 
+### 长音频分段并发（v1.20.0 起默认开）
+
+`audio_chunk_parallel`（默认开）/ `audio_chunk_sec`（默认 60 秒）：
+
+- 音频 ≥ 2×`audio_chunk_sec`（默认 120 秒）才分段；每块约 `audio_chunk_sec` 秒（最多 64 块）
+- 切点吸附到目标位置 ±8s 内的**静音段中点**（没有静音就按等分）
+- 各块**并发**识别（并发数由 `audio_concurrency` 信号量限流），时间戳加块起点偏移后合并
+- **任一块失败 → 自动回退整段单次识别**（不丢结果）；只回纯文本时用块起止当时间轴
+- 实测 6 分钟音频：33s → **8–12s**；关闭：`audio_chunk_parallel=false` 或 `audio_chunk_sec=0`
+
 ### L2：非语音声音标注
 
 `ffmpeg silencedetect` 扫出所有"有声段"，与 ASR 识别出的语音段求差集 → 标出**有声音但没人说话**的片段：
@@ -406,7 +419,33 @@ analyze_video(session_id="abc123", segments=[[10,30],[100,130]])   # 一次多�
 - 单段：`ffmpeg -ss … -t …` **重编码**成单声道 AAC（起点精确）
 - 多段：逐段切好后用 concat demuxer 拼成一段（顺序即你传的顺序），再整体交给模型
 - 限制与视频一致（≤5 段、每段 ≤300 秒），超出音频时长自动截断
-- 音频追问会带上**上一次的结论**再问一次（同一段音频可反复听）
+- 音频追问同样是**会话级多轮 messages**（历史问答 + 本次问题；同一段音频会附在最后一条 user 上，可反复听）
+
+## 会话级追问（真正的多模态对话）
+
+首轮分析返回 `session_id`；在保留期内（`session_ttl_minutes`，默认 30 分钟，每次追问续期）可**持续追问**——每次追问发给同一模型组的 messages 就是一段多轮对话，**首轮发去的媒体原样留在历史里**：
+
+```
+[user]      首轮原样：媒体 + 文本（default_prompt + 语音转写 + 首轮问题）
+              · native 组：video_url（跟随首轮实际传输方式：base64 / B站直链 / 上传链接）
+              · frames 组：image_url ×N 关键帧拼图（+ build_meta 文本）
+[assistant] 首轮分析结论
+[user]      追问 1 …
+[assistant] …
+[user]      本次追问（need_frames=true 时 content 追加 [补充说明文本, image_url×K, 问题]）
+```
+
+- **媒体一直在历史里**（与 KiraAI 框架的原生多模态、以及所有多模态对话一致）：每轮追问把首轮那条 user 消息（含视频或拼图）连同后面的问答一起重发；没有 system 消息——转写和提示词都在首轮 user 文本里
+- 前缀（首轮 user + assistant）**稳定不变** → 能命中厂商的 **prompt 前缀缓存**：实测 GLM-5.3-flash（opencode）从第 2 轮起 `cached_tokens ≈ 30240 / 30827`（约 98%）
+- **`need_frames=true` 只是「额外补充」**：给本次追问补一批更具体的帧，附在本次 user 消息里（不替换历史里的首轮媒体）
+  - 不给时间范围 → 补全片拼图（会话已有就用，没有就现抽一次）
+  - 配合 `start_sec`/`end_sec` 或 `segments` → 只抽那几段
+  - `need_frames=false`（默认）→ 不额外抽帧、不发新图
+- 首轮媒体拿不到时（文件被清 / 直链失效）自动退回**纯文字首轮**（同一段文字、无媒体），仍可追问
+- 历史保留最近 40 轮（`add_turn` 自动裁剪；首轮结论单独存在 `analysis` 里不受影响）
+- `session_id` 全局唯一、**允许跨会话使用**：KiraAI 的跨会话（KSM 会话合并 / 跨窗口路由）与子代理都可以拿着同一个 `session_id` 继续追问（不按聊天限制归属）
+- 音频会话同构：首轮文字（音频提示词 + 时长/声道/采样率元信息 + 首轮问题）→ 结论 → 历史 → 本次问题；音频由调用层附在最后一条 user 消息（OpenAI `input_audio` / Gemini 原生 `inline_data` 多轮），每轮都重新附上
+- 模型粘性不变：追问默认沿用首次分析用的模型组；显式传 `model` 会切到新组并记住
 
 ## 模型接口能力（重要）
 
@@ -415,7 +454,7 @@ analyze_video(session_id="abc123", segments=[[10,30],[100,130]])   # 一次多�
 | 智谱 GLM | 官方示例为 **URL** 形式 | `native` 或 `frames` | 官方文档仅演示公网 URL；base64 视频未在文档中保证，失败会自动降级 `frames` |
 | 阿里 Qwen (百炼) | ✅ 支持，另有 `fps` 参数 | `native` | 本地文件支持 Base64 上传 |
 | 小米 **MiMo** | ✅ 支持（URL + base64 ≤50MB） | `native` | **原生理解图像/视频/音频/文本**，1M 上下文；接口 OpenAI 兼容，可直接配进模型组；**纯音频也走它**（`input_audio`） |
-| Google **Gemini** | ❌ **不支持 video_url**（官方只认 Files API 上传 / base64 内联 / YouTube 网址）| `frames`，或 `native`+**官方端点** | 填**官方端点** `generativelanguage.googleapis.com` 时本插件会走原生 API（`inline_data` 内联，等于"上传"）；填**第三方中转**时会明确失败并降级帧模式 —— **传 URL 会被静默忽略，模型会回答「没看到视频」** |
+| Google **Gemini** | ❌ **不支持 video_url**（官方只认 Files API 上传 / base64 内联 / YouTube 网址）| `frames`，或 `native`+**官方端点** | 填**官方端点** `generativelanguage.googleapis.com` 时本插件会走原生 API（`inline_data` 内联，等于"上传"；追问的多轮对话也走原生 generateContent，因为 OpenAI 兼容层不吃 video_url）；填**第三方中转**时会明确失败并降级帧模式 —— **传 URL 会被静默忽略，模型会回答「没看到视频」** |
 | 其他 OpenAI 兼容 | 视厂商而定 | `frames` 最稳 | `native` 失败会自动降级 |
 
 **自动降级**：`native` 模式请求失败（厂商不支持 / 视频超过 20MB / 请求体过大）时，自动改用拼图帧模式重试，并在结果中标注 `native→frames`。
@@ -481,8 +520,13 @@ analyze_video(session_id="abc123", segments=[[10,30],[100,130]])   # 一次多�
 - `target_frames`：总目标帧数（默认 40）
 - `max_frames_per_grid`：每张拼图最多帧数（默认 20）
 - `grid_cols`：拼图列数（默认 5）
-- `scene_threshold`：场景变化敏感度（默认 0.3，越大越敏感）
+- `scene_threshold`：场景变化敏感度（默认 0.3，越大越敏感；ffmpeg scene score 阈值）
+- `scene_detect`（默认开）：用 ffmpeg scene score 做**真·场景切换检测**（6 分钟视频 ~4s，可检出上百个切换点）；关掉则只用 I 帧 + 均匀补帧
+- `compress_before_frames`（默认关）：抽帧前是否先压 720p（关 = 直接抽原片，更快更清晰；开 = 旧行为）
 - `frame_width` / `frame_ratio`：单帧宽度与比例
+- 扫描：`-skip_frame nokey` 只列关键帧（0.36s，旧的全帧扫描 6.8–10s）；40 帧并发抽取（6 路，2.3s）
+- 其他新键：`native_lazy_frames`（native 懒抽帧，默认开）、`audio_chunk_parallel` / `audio_chunk_sec`（长音频分段并发转写，默认开 / 60s）、`bili_download_parallel_parts`（B站 Range 并行分片，默认 12）
+- 旧的 `upload_compress_over_mb` 已合并进 `native_base64_max_mb`（显示为「内联 / 压缩阈值(MB)」）——旧键不再读取，请改用新项
 
 ## 依赖
 
@@ -492,7 +536,7 @@ analyze_video(session_id="abc123", segments=[[10,30],[100,130]])   # 一次多�
 
 ## 已知限制
 
-- 场景变化检测为启发式（基于 I 帧与相邻帧间隔突变），不是逐帧图像差异比对
+- 场景变化检测用 ffmpeg 的 scene score（解码级，非逐帧图像差异比对）；阈值由 `scene_threshold` 控制
 - B 站搜索接口在无 cookie 时可能被风控限制
 - **NapCat 官方没有 `upload_file_stream` action**（那是第三方扩展）。本插件**默认不使用它**（`napcat_stream_upload` 默认关），直接发本地路径——这也是 AstrBot 等同类软件的做法。个别协议端在这条扩展链路上出现过 **WebSocket 断开 / 程序退出**，默认关闭即可规避；只有确实需要"客户端与 bot 不共盘"的跨机器上传时才建议开启
 - **B 站临时直链有时效**（URL 里的 `deadline=` 签名）：只能现取现用，反复访问**不会**延长有效期；要长期分享请用 `send_video`
@@ -538,7 +582,7 @@ bot：《原神》4.2 前瞻直播，主要看点：…        ← 完成时（�
 | 配置 | 默认 | 说明 |
 |------|------|------|
 | `async_analyze` | **开** | 首次分析后台执行。关闭则工具等分析完再返回（会受框架工具超时制约，不建议） |
-| `async_followup` | **关** | 追问也后台执行。追问复用内存拼图、很快，默认同步即可 |
+| `async_followup` | **关** | 追问也后台执行。追问会重放首轮媒体，默认同步（软预算内返回）即可 |
 | `max_parallel_per_chat` | **3** | 每会话同时进行的分析任务上限（**追问不计入**） |
 | `max_parallel_global` | **6** | 全局上限，0=不限 |
 | `queue_timeout_sec` | **600** | 排队上限，超时告知「未执行」（不静默丢失） |
@@ -588,6 +632,18 @@ python3 tests/audit_audio_v1190.py  # 34 项：音频探测/裁剪/拼接、inpu
 <details>
 <summary><b>📜 更新日志</b>（点击展开，共 20+ 个版本）</summary>
 
+- **1.20.0** — **全链路提速：并行 + 去冗余 + 传输顺序重排 + 真场景检测（配置兼容，老用户自动受益）**
+  - **native 懒抽帧**：首次分析不再压缩/抽帧/拼图（实测省 15~45s）；降级或追问需要画面时按需补算（~7s，之后复用）；`native_lazy_frames` 可关回旧行为。
+  - **frames 不再无谓压缩**：拼图单元只有 320px 宽，压缩零收益还降画质（实测省 29.7s）；`compress_before_frames` 可开回旧行为。
+  - **抽帧重做**：`-skip_frame nokey` 扫描（0.36s vs 全帧 6.8–10s）+ **ffmpeg scene score 真场景检测**（实测 110 个切换点，旧启发式恒为 0）+ 选帧改为均匀抽样（不再全挤开头）+ 40 帧并发抽取（2.3s vs 15–19s）。
+  - **B站下载**：Range 分片并发（12 片，15MB 16s → 1.8s；失败自动回退单流）；`get_bili_info` / 直链 / 音频流 60s TTL 缓存（一次分析 7 个 API 请求 → 3 个）；新增 DASH 音频流下载（2.8MB/0.6s，ASR 专用）。
+  - **语音转写**：长音频按静音切点**分段并发**（默认开；6 分钟 33s → ~8s，任一块失败回退整段）；转写与媒体准备**并行**；B站下载完成即**预取转写**；转写缓存按 `bvid+cid`（时间段分析不再重跑 ASR，修 bug）。
+  - **native 传输顺序**：`base64(≤20MB) → 公网直连（B站直链）→ 上传 URL → 压缩后 base64 → frames`；修掉「直链前先压缩」「重复压缩」「upload 关闭仍压缩」。
+  - **Gemini 中转自动适配**：官方端点走原生 generateContent；第三方中转自动尝试 OpenAI 兼容 `video_url` ⇄ 原生（按 base+model 记忆成功路径）；**假成功校验**（prompt_tokens 过低 = 中转丢了视频 → 换路径/降级）；429/5xx/超时自动重试 2 次。
+  - **上传**：默认只留 litterbox（x0.at 实测不可用已移出默认）；连接超时 6s、单 host 60s、失败熔断 10 分钟。
+  - **新配置**：`native_lazy_frames`、`scene_detect`、`compress_before_frames`、`audio_chunk_parallel`、`audio_chunk_sec`、`native_base64_max_mb`、`bili_download_parallel_parts`；旧键 `upload_compress_over_mb` 合并进 `native_base64_max_mb`（旧键不再读取）。
+  - **会话级追问（真正的多模态对话）**：追问 messages = 首轮原样（媒体+文字）+ 首轮结论 + 历史问答 + 本次问题（无 system、不再拼「之前: analysis[:500]」）；native 首轮视频按首轮传输方式重放（base64 / B站直链 / 上传链接），frames 用拼图；`need_frames=true` 只做**额外补充**（可配 start_sec/end_sec 只抽某段）；音频会话同构；`session_id` 全局唯一、允许跨会话/子代理使用；实测前缀缓存命中约 98%。
+  - 测试：新增 `tests/audit_perf_v120.py`（67 项）；修掉 2 个固定 sleep 的竞态测试。
 - **1.19.0** — **从「视频理解」扩展为「音视频理解」：单独的音频也能被模型听见**
   - 新的音频来源：`Record`（QQ/TG 语音、音乐，常见 base64）与音频文件 `File`（QQ 群/私聊文件、TG 文档，按 mime/扩展名识别，pdf/zip 不算）。
     递归扫描引用消息与合并转发，与视频同一套 `cache_scope`（mentioned/batch/all）与缓存治理（TTL/总量/条数）。
@@ -596,7 +652,7 @@ python3 tests/audit_audio_v1190.py  # 34 项：音频探测/裁剪/拼接、inpu
   - 分析：`analyze_video` 自动识别音频来源 → `probe_audio` →（时间段则精确切段/多段拼接）→（过大则压缩）→ `analyze_audio_native`。
     OpenAI 兼容走 `input_audio`，Gemini 走原生 `inline_data`；**`frames` 组硬拦截**，不会把音频发给纯视觉模型。
   - 提示词区分：纯音频使用独立的 `audio_default_prompt`（不再要求「描述画面」），并附时长/声道/采样率元信息。
-  - 会话：音频会话同样有 `session_id`、时间段分析与追问（追问带上一次结论，与视频一样不占并发槽）。
+  - 会话：音频会话同样有 `session_id`、时间段分析与追问（会话级多轮 messages，与视频一样不占并发槽）。
   - 配置只加 4 项：`audio_analysis_enabled`、`max_audio_size_mb`、`max_audio_duration_sec`、`audio_default_prompt`（后两者 0 = 跟随视频上限）。
 
 - **1.18.2** — **标注补标题 + 彻底去掉「下一轮补失败原因」**

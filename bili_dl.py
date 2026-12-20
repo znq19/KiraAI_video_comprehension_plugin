@@ -52,8 +52,9 @@ async def _get_json(client, url, params=None):
 
 
 class _Requester:
-    def __init__(self, cookie="", timeout=60.0, proxy_mode="auto"):
+    def __init__(self, cookie="", timeout=60.0, proxy_mode="auto", parallel_parts: int = 0):
         self.cookie = cookie; self.timeout = timeout; self.proxy_mode = proxy_mode
+        self.parallel_parts = int(parallel_parts or 0)
     async def _get_once(self, url, params, use_proxy):
         async with _client(self.cookie, self.timeout, use_proxy) as c:
             return await _get_json(c, url, params)
@@ -62,10 +63,104 @@ class _Requester:
         except BiliNetError:
             if self.proxy_mode != "auto": raise
             return await self._get_once(url, params, True)
+
+    async def _range_probe(self, url, use_proxy) -> int:
+        """用 Range: bytes=0-0 探测总大小（支持 Range 才返回 >0）。"""
+        async with _client(self.cookie, self.timeout, use_proxy) as c:
+            async with c.stream("GET", url, headers={"Range": "bytes=0-0"}) as r:
+                cr = r.headers.get("content-range") or ""
+                if r.status_code == 206 and "/" in cr:
+                    try:
+                        return int(cr.rsplit("/", 1)[-1])
+                    except ValueError:
+                        return 0
+                return 0
+
+    async def _stream_parallel(self, url, tmp, parts: int) -> bool:
+        """Range 分片并行下载到 tmp（.part）。成功 True；不支持/失败 False（回退单流）。
+
+        实测 B站 CDN 单连接被限速 ~0.9MB/s，12 片并行 15MB 只要 ~1.8s（单流 16s）。
+        """
+        modes = [False, True] if self.proxy_mode == "auto" else [False]
+        for use_proxy in modes:
+            try:
+                size = await self._range_probe(url, use_proxy)
+            except Exception:
+                size = 0
+            if not size or size < 2 * 1024 * 1024:
+                return False
+            n = max(2, min(int(parts), 32, max(2, size // (512 * 1024))))
+            part_dir = Path(str(tmp) + ".parts")
+            try:
+                await asyncio.to_thread(part_dir.mkdir, parents=True, exist_ok=True)
+
+                async def _one(i: int):
+                    s = size * i // n
+                    e = size * (i + 1) // n - 1
+                    p = part_dir / f"{i:02d}.part"
+                    async with _client(self.cookie, self.timeout, use_proxy) as c:
+                        async with c.stream("GET", url, headers={"Range": f"bytes={s}-{e}"}) as r:
+                            if r.status_code != 206:
+                                raise BiliError(f"Range 分片失败 HTTP {r.status_code}")
+                            got = 0
+                            with open(p, "wb") as f:
+                                async for chunk in r.aiter_bytes(1024 * 1024):
+                                    got += len(chunk)
+                                    await asyncio.to_thread(f.write, chunk)
+                    if got != e - s + 1:
+                        raise BiliError(f"Range 分片大小不符 {got} != {e - s + 1}")
+                    return p
+
+                tasks = [asyncio.ensure_future(_one(i)) for i in range(n)]
+                try:
+                    paths = await asyncio.gather(*tasks)
+                except BaseException:
+                    for t in tasks:                      # 一片失败 → 取消其余分片，避免残留写入
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
+
+                def _concat():
+                    with open(tmp, "wb") as out:
+                        for p in paths:
+                            with open(p, "rb") as f:
+                                shutil.copyfileobj(f, out)
+
+                await asyncio.to_thread(_concat)
+                return True
+            except asyncio.CancelledError:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                raise
+            except Exception:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                continue
+            finally:
+                await asyncio.to_thread(shutil.rmtree, part_dir, ignore_errors=True)
+        return False
+
     async def stream(self, url, fpath):
-        """流式写 .part，成功后原子替换；网络取消时不会留下半截正式缓存。"""
+        """流式写 .part，成功后原子替换；网络取消时不会留下半截正式缓存。
+
+        parallel_parts>1 时先用 Range 分片并发下载（失败/不支持自动回退单流）。
+        """
         fpath = Path(fpath)
         tmp = Path(str(fpath) + ".part")
+        if self.parallel_parts > 1:
+            try:
+                if await self._stream_parallel(url, tmp, self.parallel_parts):
+                    await asyncio.to_thread(os.replace, tmp, fpath)
+                    return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
         for use_proxy in (False, True):
             try:
                 async with _client(self.cookie, self.timeout, use_proxy) as c:
@@ -177,12 +272,51 @@ async def search_bili(keyword, count=5, cookie="", proxy_mode="auto"):
 #  视频信息
 # ══════════════════════════════════════════════════════
 
+# ══════════════════════════════════════════════════════
+#  短 TTL 缓存（避免一次分析里重复打 view / playurl）
+# ══════════════════════════════════════════════════════
+
+_CACHE_TTL = 60.0
+_CACHE_MAX = 64
+_CACHE: dict = {}
+
+
+def _cache_key(*parts) -> str:
+    return "|".join(str(p) for p in parts)
+
+
+def _cookie_tag(cookie: str) -> str:
+    return hashlib.md5((cookie or "").encode("utf-8")).hexdigest()[:8]
+
+
+def _cache_get(key):
+    ent = _CACHE.get(key)
+    if not ent:
+        return None
+    ts, val = ent
+    if time.time() - ts > _CACHE_TTL:
+        _CACHE.pop(key, None)
+        return None
+    return val
+
+
+def _cache_put(key, val):
+    _CACHE[key] = (time.time(), val)
+    if len(_CACHE) > _CACHE_MAX:
+        for k in list(_CACHE)[: len(_CACHE) - _CACHE_MAX]:
+            _CACHE.pop(k, None)
+
+
 async def get_bili_info(bvid, cookie="", timeout=60.0, proxy_mode="auto"):
+    key = _cache_key("info", bvid, _cookie_tag(cookie))
+    hit = _cache_get(key)
+    if hit is not None:
+        return dict(hit)
     req = _Requester(cookie, timeout, proxy_mode)
     d = await req.get_json(f"{API_BASE}/x/web-interface/view", {"bvid": bvid})
     if d.get("code") != 0: raise BiliError(f"获取信息失败 (code={d.get('code')})")
     data = d["data"]
-    return {
+    info = {
         "bvid": bvid, "cid": data.get("cid", 0),
         "title": data.get("title", bvid),
         "duration": int(data.get("duration", 0)),
@@ -190,6 +324,8 @@ async def get_bili_info(bvid, cookie="", timeout=60.0, proxy_mode="auto"):
         "up_mid": data.get("owner", {}).get("mid", 0),
         "pic": data.get("pic", ""),
     }
+    _cache_put(key, info)
+    return dict(info)
 
 
 # ══════════════════════════════════════════════════════
@@ -265,6 +401,10 @@ async def get_bili_direct_url(bvid, cid, cookie="", timeout=30.0, proxy_mode="au
 
     返回 (url, quality_code, length_ms)。
     """
+    key = _cache_key("direct", bvid, cid, _cookie_tag(cookie))
+    hit = _cache_get(key)
+    if hit is not None:
+        return hit
     req = _Requester(cookie, timeout, proxy_mode)
     params = {"bvid": bvid, "cid": cid, "fnval": 1, "platform": "html5", "high_quality": 1}
     d = await req.get_json(f"{API_BASE}/x/player/playurl", params)
@@ -284,7 +424,36 @@ async def get_bili_direct_url(bvid, cid, cookie="", timeout=30.0, proxy_mode="au
     url = (first.get("url") or "").strip()
     if not url:
         raise BiliError("MP4 直链为空")
-    return url, int(data.get("quality") or 0), int(first.get("length") or 0)
+    out = (url, int(data.get("quality") or 0), int(first.get("length") or 0))
+    _cache_put(key, out)
+    return out
+
+
+async def get_bili_audio_url(bvid, cid, cookie="", timeout=30.0, proxy_mode="auto"):
+    """取 B 站 DASH **音频流**直链（2.8MB / 6 分钟，0.6s 可下完）。
+
+    native 直连模式只做语音转写时用它 —— 不必下整段视频（15MB / 16s）。
+    """
+    key = _cache_key("audio", bvid, cid, _cookie_tag(cookie))
+    hit = _cache_get(key)
+    if hit is not None:
+        return hit
+    req = _Requester(cookie, timeout, proxy_mode)
+    urls = await _get_video_urls(req, bvid, cid, quality_hint=0)
+    url = (urls or {}).get("audio_url") or ""
+    if not url:
+        raise BiliError("该视频没有独立音频流")
+    _cache_put(key, url)
+    return url
+
+
+async def download_bili_audio(bvid, cid, out_path, cookie="", timeout=60.0,
+                              proxy_mode="auto", parallel_parts: int = 0) -> str:
+    """把 B 站 DASH 音频流下载到 out_path（原子写，失败不留半截）。"""
+    url = await get_bili_audio_url(bvid, cid, cookie, timeout, proxy_mode)
+    req = _Requester(cookie, timeout, proxy_mode, parallel_parts=parallel_parts)
+    await req.stream(url, out_path)
+    return str(out_path)
 
 
 def _unlink_quiet(path):
@@ -319,15 +488,19 @@ async def _valid_cached_video(path) -> bool:
 async def download_bili_video(bvid, out_dir, info=None, cookie="",
                                timeout=120.0, max_seconds=0, proxy_mode="auto",
                                quality: str = "",
-                               prefer_html5: bool = True) -> tuple[str, dict]:
-    """按质量下载并原子写缓存；low 保留 html5 免合并优先策略。"""
+                               prefer_html5: bool = True,
+                               parallel_parts: int = 0) -> tuple[str, dict]:
+    """按质量下载并原子写缓存；low 保留 html5 免合并优先策略。
+
+    parallel_parts>1 时走 Range 分片并发下载（失败自动回退单流）。
+    """
     quality = quality if quality in ("low", "medium", "original") else "low"
     quality_hint = {"low": 360, "medium": 720, "original": 0}[quality]
     # medium/original 需要对应 DASH 档，不能被 html5 的较低清晰度悄悄替代。
     prefer_html5 = bool(prefer_html5 and quality == "low")
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    req = _Requester(cookie, timeout, proxy_mode)
+    req = _Requester(cookie, timeout, proxy_mode, parallel_parts=parallel_parts)
     info = info or await get_bili_info(bvid, cookie, timeout, proxy_mode)
     if max_seconds and info["duration"] > max_seconds:
         raise BiliError(f"视频时长 {info['duration']}s 超过上限 {max_seconds}s")
@@ -369,7 +542,9 @@ async def download_bili_video(bvid, out_dir, info=None, cookie="",
             has_audio = False
 
     if has_audio:
-        merge_path = out_dir / f".{fpath.stem}_merge.mp4"
+        # 非隐藏名（崩溃遗留时才会被缓存清理按条数/TTL 回收，
+        # 隐藏的 `.x_merge.mp4` 会被 _scan_cache 的隐藏豁免规则永远跳过）
+        merge_path = out_dir / f"{fpath.stem}_merge.mp4"
         try:
             r = await run_subprocess([
                 "ffmpeg", "-y", "-i", str(vpath), "-i", str(apath),
