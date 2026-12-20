@@ -2939,7 +2939,8 @@ class VideoComprehensionPlugin(BasePlugin):
             except OSError:
                 pass
             await download_bili_audio(bvid, cid, path, cookie=self.bili_cookie,
-                                      timeout=self.dl_timeout)
+                                      timeout=self.dl_timeout,
+                                      parallel_parts=self.bili_download_parallel_parts)
         return path
 
     async def _await_transcript_task(self, task, wait: float) -> dict:
@@ -4303,7 +4304,7 @@ class VideoComprehensionPlugin(BasePlugin):
             try:
                 analysis = await analyze_audio_native(
                     profile, send_path, f"{meta}\n\n{question or '请分析这段音频'}",
-                    prompt)
+                    prompt, duration=duration)
             except Exception as e:
                 raise VideoAnalysisError(
                     f"AI分析失败（{profile.label or profile.name}: "
@@ -4972,7 +4973,8 @@ class VideoComprehensionPlugin(BasePlugin):
             raise VideoAnalysisError("音频文件已失效（可能被缓存清理），请重新发送或重新分析")
         ctx = f"之前的结论: {sess.analysis[:1500]}\n\n追问: {question}"
         try:
-            ans = await analyze_audio_native(profile, path, ctx, self.audio_default_prompt)
+            ans = await analyze_audio_native(profile, path, ctx, self.audio_default_prompt,
+                                             duration=sess.duration)
         except Exception as e:
             raise VideoAnalysisError(f"追问失败: {type(e).__name__}: {e}") from e
         sess.add_turn(question, ans)

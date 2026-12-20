@@ -272,7 +272,7 @@ def _check_video_tokens(prompt_tokens, duration) -> None:
 
 
 def _check_audio_tokens(prompt_tokens, duration) -> None:
-    """音频版假成功校验（保守阈值：时长秒×2，最低 30）。"""
+    """音频版假成功校验（很保守：时长秒×1，最低 20 —— 真实音频 ~26-32 tokens/s）。"""
     if not prompt_tokens or not duration:
         return
     try:
@@ -282,7 +282,7 @@ def _check_audio_tokens(prompt_tokens, duration) -> None:
         return
     if dur < 2:
         return
-    floor = max(30, int(dur * 2))
+    floor = max(20, int(dur * 1))
     if pt < floor:
         raise NativeCallError(
             f"疑似服务端忽略了音频输入（prompt_tokens={pt} < {floor}，时长 {dur:.0f}s）")

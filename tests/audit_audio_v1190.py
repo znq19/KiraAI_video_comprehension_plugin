@@ -217,7 +217,7 @@ async def plugin_flow(root):
 
     calls = []
 
-    async def fake_audio_native(profile, path, question, prompt):
+    async def fake_audio_native(profile, path, question, prompt, **kw):
         calls.append((profile.name, path, question, prompt))
         await asyncio.sleep(0.05)
         return "这是一段 440Hz 的测试音"
@@ -321,7 +321,7 @@ async def segment_flow(root):
 
     calls = []
 
-    async def fake_native(profile, path, question, prompt):
+    async def fake_native(profile, path, question, prompt, **kw):
         calls.append((path, question))
         return "片段回答"
 

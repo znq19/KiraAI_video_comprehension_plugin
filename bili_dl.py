@@ -448,10 +448,10 @@ async def get_bili_audio_url(bvid, cid, cookie="", timeout=30.0, proxy_mode="aut
 
 
 async def download_bili_audio(bvid, cid, out_path, cookie="", timeout=60.0,
-                              proxy_mode="auto") -> str:
+                              proxy_mode="auto", parallel_parts: int = 0) -> str:
     """把 B 站 DASH 音频流下载到 out_path（原子写，失败不留半截）。"""
     url = await get_bili_audio_url(bvid, cid, cookie, timeout, proxy_mode)
-    req = _Requester(cookie, timeout, proxy_mode)
+    req = _Requester(cookie, timeout, proxy_mode, parallel_parts=parallel_parts)
     await req.stream(url, out_path)
     return str(out_path)
 
