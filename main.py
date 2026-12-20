@@ -2695,8 +2695,8 @@ class VideoComprehensionPlugin(BasePlugin):
             sec = float(self.audio_chunk_sec or 0)
         except (TypeError, ValueError):
             sec = 60.0
-        n = max(2, min(int(self.audio_concurrency or 1),
-                       int(math.ceil(total / max(15.0, sec)))))
+        # 分块数按目标块长算（最多 64 块）；并发由信号量按 audio_concurrency 限流
+        n = max(2, min(64, int(math.ceil(total / max(15.0, sec)))))
         cuts = self._chunk_cut_points(speech_ranges, total, n)
         bounds = []
         prev = 0.0
