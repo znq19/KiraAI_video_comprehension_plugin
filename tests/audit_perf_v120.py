@@ -709,6 +709,7 @@ async def cleanup_coverage_checks():
 async def session_followup_checks(root):
     print("\n── J. 会话级追问（首轮媒体重放 / need_frames 补帧 / 音频） ──")
     inst, mm = sc.build_plugin(str(root / "j"), {})
+    inst.max_session_per_user = 50        # 本测试在同一 sid 下建多个会话，别触发 LRU 淘汰
     inst.other_cache_dir = str(root / "j" / "cache"); os.makedirs(inst.other_cache_dir, exist_ok=True)
     inst._profiles = [llm_proxy.ModelProfile(group=1, enabled=True, name="m",
                         api_base="https://x/v1", api_key="k", mode="frames", priority=1,
@@ -864,7 +865,30 @@ async def session_followup_checks(root):
     finally:
         inst._ensure_session_grids = orig_ensure
 
-    # ⑤ 会话归属：别的聊天拿同一个 session_id 会被拒（不会串上下文）
+    # ⑦ 重新发起首轮分析 → 历史对话重置（旧追问轮次不再进 messages）
+    orig_native = mm.analyze_native
+    inst._profiles[0].mode = "native"
+
+    async def fake_native2(profile, path, q, prompt, video_url=None, duration=0):
+        return "RE-ANS"
+
+    mm.analyze_native = fake_native2
+    try:
+        hist_sess = mm.VideoSession("s_hist", "sid", "local", str(v))
+        hist_sess.duration = 2.0
+        hist_sess.analysis = "旧结论"
+        hist_sess.add_turn("旧问题", "旧回答")
+        inst._sessions["s_hist"] = hist_sess
+        inst._sid_sessions.setdefault("sid", []).append("s_hist")
+        await inst._vision("s_hist", "sid", "local", str(v), "", "再分析一次")
+        check("重新发起首轮分析 → 历史对话重置（旧追问轮次清空）",
+              hist_sess.history == [] and "RE-ANS" in (hist_sess.analysis or ""),
+              str(hist_sess.history)[:80])
+    finally:
+        mm.analyze_native = orig_native
+        inst._profiles[0].mode = "frames"
+
+    # ⑧ 跨会话 / 子代理可用 session_id
     class _OtherEv:
         def __init__(self):
             self.session = types.SimpleNamespace(sid="qq:dm:other")
@@ -873,6 +897,9 @@ async def session_followup_checks(root):
     rr = await inst._tool_analyze(_OtherEv(), session_id="sj", question="跨会话追问")
     check("跨会话/子代理用 session_id 可用（只要求 id 唯一，不按聊天限制）",
           "不属于当前会话" not in rr and ("答复" in rr or "🤖" in rr), rr[:120])
+    check("跨会话追问不登记进对方 sid 的会话表（不动它的 LRU 上限）",
+          "sj" not in inst._sid_sessions.get("qq:dm:other", []),
+          str(inst._sid_sessions.get("qq:dm:other")))
 
 
 # ── H. 配置默认值 / schema 对齐 ──────────────────────────────

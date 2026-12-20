@@ -3711,7 +3711,11 @@ class VideoComprehensionPlugin(BasePlugin):
             if not sess: return f"⚠️ session_id={session_id} 不存在"
             # 不按聊天限制归属：KiraAI 的跨会话（KSM 会话合并/跨窗口路由）与子代理
             # 都可能带着别的 sid 来追问；只要 session_id 全局唯一（源内容 md5 前 12 位）即可。
-            self._register_session(sess, sid)
+            # 只有同聊天才登记进该 sid 的会话表（跨会话登记会动那个 sid 的 LRU 上限，
+            # 可能误把别人的会话降级/淘汰）。
+            _owner = getattr(sess, "sid", "") or ""
+            if not _owner or _owner == sid:
+                self._register_session(sess, sid)
             if question and need_frames:
                 # 追问 + 额外补帧：这里的 segs 只是「补帧的范围」（不是新的时间段分析）
                 return await self._submit_or_run(
@@ -4513,6 +4517,7 @@ class VideoComprehensionPlugin(BasePlugin):
             bili_cid=_cid())
         sess.analysis = analysis; sess.analysis_model = label; sess.analysis_mode = profile.mode
         sess.first_question = (question or "").strip() or "请完整分析这段视频"
+        sess.history = []           # 新一轮首轮分析 = 新的对话（旧的追问轮次不再进 messages）
         # 首轮媒体类型 + 传输方式（追问重放首轮时按原样重建）
         if profile.mode != "native" or "→frames" in (label or ""):
             sess.first_media_kind = "frames"; sess.first_media_mode = "frames"
