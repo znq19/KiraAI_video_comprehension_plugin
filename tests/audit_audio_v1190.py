@@ -225,6 +225,16 @@ async def plugin_flow(root):
     mm.analyze_audio_native = fake_audio_native       # main.py 按名字导入，需同时打补丁
     inst._audio_analyze.__globals__["analyze_audio_native"] = fake_audio_native
 
+    chat_calls = []
+
+    async def fake_audio_chat(profile, path, messages):
+        chat_calls.append((profile.name, path, messages))
+        await asyncio.sleep(0.05)
+        return "追问的回答"
+
+    mm.analyze_audio_chat = fake_audio_chat
+    inst._audio_followup.__globals__["analyze_audio_chat"] = fake_audio_chat
+
     src = make_audio(root / "voice.mp3", 2)
     ev = Ev()
     r = await inst._tool_analyze(ev, local_path=str(src))
@@ -242,12 +252,16 @@ async def plugin_flow(root):
     sid0 = sess_ids[0]
     check("会话来源标记为 audio", inst._sessions[sid0].source == "audio")
 
-    # 音频追问：与视频追问同一机制（不占并发槽，轻量分支）
-    calls.clear()
+    # 音频追问：会话级 messages（system 资料 + 首轮问答 + 本次追问）
+    calls.clear(); chat_calls.clear()
     r2 = await inst._tool_analyze(ev, session_id=sid0, question="再具体点")
-    await _wait_until(lambda: len(calls) >= 1)
-    check("音频追问同样调用模型",
-          len(calls) == 1 and "之前的结论" in calls[0][2], str(calls)[:160])
+    await _wait_until(lambda: len(chat_calls) >= 1)
+    _cm = chat_calls[-1][2] if chat_calls else []
+    check("音频追问走会话级 messages（system + 首轮问答 + 追问）",
+          len(chat_calls) == 1 and len(_cm) >= 4 and _cm[0].get("role") == "system"
+          and _cm[1].get("role") == "user" and _cm[2].get("role") == "assistant"
+          and _cm[-1].get("role") == "user" and _cm[-1].get("content") == "再具体点",
+          str(_cm)[:160])
     check("音频追问返回结果文本", "🤖" in r2 or "已开始" in r2 or "已排队" in r2, repr(r2[:120]))
     check("音频追问不额外占并发槽", inst._running_count(ev.session.sid) == 0,
           str(inst._running_count(ev.session.sid)))
@@ -336,8 +350,18 @@ async def segment_flow(root):
     check("音频时间段真的调用了模型", bool(calls), str(calls)[:100])
 
     calls.clear()
+    chat_calls2 = []
+
+    async def fake_chat2(profile, path, messages):
+        chat_calls2.append((path, messages))
+        return "片段回答"
+
+    inst._audio_followup.__globals__["analyze_audio_chat"] = fake_chat2
     r2 = await inst._followup(sess, "再详细点")
-    check("音频追问带上次结论", bool(calls) and "之前的结论" in calls[0][1], str(calls)[:120])
+    _m2 = chat_calls2[0][1] if chat_calls2 else []
+    check("音频追问走会话级 messages（含历史 assistant + 本次问题）",
+          bool(chat_calls2) and any(m.get("role") == "assistant" for m in _m2)
+          and _m2[-1].get("content") == "再详细点", str(_m2)[:200])
     check("音频追问返回结果", "片段回答" in r2, repr(r2[:80]))
     await inst.terminate()
 

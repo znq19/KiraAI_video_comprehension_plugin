@@ -676,6 +676,92 @@ async def cleanup_coverage_checks():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ── J. 会话级追问（messages 历史 / need_frames / 音频） ──────
+
+async def session_followup_checks(root):
+    print("\n── J. 会话级追问（messages 历史 / need_frames / 音频） ──")
+    inst, mm = sc.build_plugin(str(root / "j"), {})
+    inst.other_cache_dir = str(root / "j" / "cache"); os.makedirs(inst.other_cache_dir, exist_ok=True)
+    inst._profiles = [llm_proxy.ModelProfile(group=1, enabled=True, name="m",
+                        api_base="https://x/v1", api_key="k", mode="frames", priority=1,
+                        max_video_sec=600, label="M")]
+    v = make_video(root / "j" / "v.mp4", seconds=2)
+    sess = mm.VideoSession("sj", "sid", "local", str(v))
+    sess.duration = 2.0
+    sess.analysis = "首轮结论"
+    sess.first_question = "请完整分析这段视频"
+    sess.transcript_doc = "【视频语音转写】\n[00:00.000 → 00:02.000] 你好"
+    sess.compressed_path = str(v)
+    sess.grids_base64 = []
+    inst._register_session(sess, "sid")
+
+    calls = []
+
+    async def fake_chat(profile, messages):
+        calls.append(messages)
+        return "答复"
+
+    mm.analyze_chat = fake_chat
+    inst._followup.__globals__["analyze_chat"] = fake_chat
+
+    r = await inst._followup(sess, "他说了什么")
+    m = calls[-1]
+    check("追问：messages = system 资料 + 首轮问答 + 本次问题",
+          len(m) == 4 and m[0]["role"] == "system" and "视频语音转写" in m[0]["content"]
+          and m[1] == {"role": "user", "content": "请完整分析这段视频"}
+          and m[2] == {"role": "assistant", "content": "首轮结论"}
+          and m[3] == {"role": "user", "content": "他说了什么"}, str(m)[:200])
+    check("追问：默认不抽帧/不带图（grids 仍为空）",
+          sess.grids_base64 == [] and "答复" in r, f"grids={len(sess.grids_base64)}")
+
+    r2 = await inst._followup(sess, "画面里有什么", need_frames=True)
+    m2 = calls[-1]
+    last = m2[-1]
+    check("追问 need_frames=true → 附拼图 + build_meta 段",
+          isinstance(last.get("content"), list)
+          and any(p.get("type") == "image_url" for p in last["content"])
+          and any(p.get("type") == "text" and "【视频帧分析】" in p.get("text", "")
+                  for p in last["content"]), str(last)[:160])
+    check("追问：history 自动带上（上一轮问答在 messages 里）",
+          any(x.get("role") == "assistant" and "答复" in str(x.get("content")) for x in m2)
+          and len(m2) == 6 and [x["role"] for x in m2] ==
+          ["system", "user", "assistant", "user", "assistant", "user"],
+          str([x.get("role") for x in m2]))
+
+    # 音频会话：同一套 messages 结构（音频由 analyze_audio_chat 附到最后一条 user）
+    wav = root / "j" / "a.wav"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+                    "sine=frequency=440:sample_rate=16000", "-t", "1", str(wav)],
+                   check=True, timeout=30)
+    asess = mm.VideoSession("sa", "sid", "audio", str(wav))
+    asess.duration = 1.0
+    asess.analysis = "音频结论"
+    asess.first_question = "请分析这段音频"
+    acalls = []
+
+    async def fake_achat(profile, path, messages):
+        acalls.append((path, messages))
+        return "音频答复"
+
+    inst._audio_followup.__globals__["analyze_audio_chat"] = fake_achat
+    ra = await inst._followup(asess, "说了什么")
+    am = acalls[-1][1] if acalls else []
+    check("音频追问：messages 结构一致（system 资料 + 首轮问答 + 问题）",
+          len(am) == 4 and am[0]["role"] == "system" and "音频" in am[0]["content"]
+          and am[1]["role"] == "user" and am[2]["role"] == "assistant"
+          and am[-1] == {"role": "user", "content": "说了什么"}, str(am)[:200])
+    check("音频追问返回结果", "音频答复" in ra, ra[:60])
+
+    # 会话归属：别的聊天拿同一个 session_id 会被拒（不会串上下文）
+    class _OtherEv:
+        def __init__(self):
+            self.session = types.SimpleNamespace(sid="qq:dm:other")
+            self.adapter = types.SimpleNamespace(name="qq", platform="QQ")
+            self.message = types.SimpleNamespace(message_id="m", chain=[])
+    rr = await inst._tool_analyze(_OtherEv(), session_id="sj", question="串问")
+    check("跨会话用 session_id 被拒（不会串）", "不属于当前会话" in rr, rr[:120])
+
+
 # ── H. 配置默认值 / schema 对齐 ──────────────────────────────
 
 def config_checks():
@@ -752,6 +838,7 @@ async def main():
         await upload_checks(root)
         await llm_checks(root)
         await cleanup_coverage_checks()
+        await session_followup_checks(root)
         config_checks()
     finally:
         shutil.rmtree(root, ignore_errors=True)

@@ -613,3 +613,119 @@ async def analyze_frames(profile: ModelProfile, grids: list[str],
 
     resp = await _with_retry(_call)
     return resp.choices[0].message.content or "(无回复)"
+
+
+# ══════════════════════════════════════════════════════════════
+#  会话级追问（多轮对话）
+# ══════════════════════════════════════════════════════════════
+
+async def analyze_chat(profile: ModelProfile, messages: list) -> str:
+    """OpenAI 兼容的多轮对话（messages 原样发；content 可以是 str 或多模态段列表）。
+
+    追问走这里：历史 = system 视频资料 + 首轮问答 + 之前的追问问答，末尾是本次问题。
+    """
+    async def _call():
+        async with AsyncOpenAI(api_key=profile.api_key, base_url=profile.api_base) as client:
+            return await client.chat.completions.create(
+                model=profile.name,
+                messages=messages,
+                timeout=180,
+                extra_headers=profile.extra_headers or None,
+                extra_body=profile.extra_body or None,
+            )
+
+    resp = await _with_retry(_call)
+    return resp.choices[0].message.content or "(无回复)"
+
+
+async def analyze_audio_chat(profile: ModelProfile, audio_path: str, messages: list) -> str:
+    """多轮音频会话：messages 为 system/user/assistant 文本，音频附在最后一条 user 上。
+
+    - Gemini 系：原生 generateContent（contents 多轮；音频 inline_data 放在最后一条 user）
+    - 其它：OpenAI 兼容 chat.completions（最后一条 user 的 content 变成 input_audio + text）
+    """
+    if profile.mode != "native":
+        raise RuntimeError(
+            f"模型组「{profile.label or profile.name}」配置的是 {profile.mode} 模式，"
+            f"不允许走原生音频调用（纯音频需要能听音频的 native 模型组）"
+        )
+    size_mb = os.path.getsize(audio_path) / (1024 * 1024)
+    if size_mb > AUDIO_MAX_MB:
+        raise RuntimeError(
+            f"音频 {size_mb:.1f}MB 超过原生模式上限 {AUDIO_MAX_MB}MB（base64 后约 ×1.33）"
+        )
+    msgs = [dict(m) for m in (messages or [])]
+    if not msgs:
+        raise RuntimeError("空对话")
+    idx = -1
+    for i in range(len(msgs) - 1, -1, -1):
+        if msgs[i].get("role") == "user":
+            idx = i
+            break
+    if idx < 0:
+        raise RuntimeError("对话里没有 user 消息")
+
+    if _looks_gemini(profile):
+        import httpx
+        b64 = await asyncio.to_thread(_encode_media_file, audio_path)
+        contents = []
+        sys_text = ""
+        first_user_done = False
+        for i, m in enumerate(msgs):
+            role = m.get("role")
+            content = m.get("content")
+            text = content if isinstance(content, str) else ""
+            if role == "system":
+                sys_text = (sys_text + "\n\n" + text).strip()
+                continue
+            g_role = "model" if role == "assistant" else "user"
+            parts = []
+            if i == idx:
+                parts.append({"inline_data": {"mime_type": audio_mime(audio_path), "data": b64}})
+            if not first_user_done and sys_text:
+                text = sys_text + "\n\n" + text
+            parts.append({"text": text})
+            contents.append({"role": g_role, "parts": parts})
+            first_user_done = True
+        payload = {"contents": contents}
+        headers = {"x-goog-api-key": profile.api_key, "Content-Type": "application/json"}
+        headers.update(profile.extra_headers or {})
+
+        async def _post():
+            async with httpx.AsyncClient(timeout=300) as c:
+                return await c.post(_gemini_url(profile),
+                                    json={**payload, **(profile.extra_body or {})},
+                                    headers=headers)
+
+        r = await _with_retry(_post)
+        if r.status_code != 200:
+            raise NativeCallError(
+                f"Gemini 音频调用失败 HTTP {r.status_code}: {r.text[:200]}", r.status_code)
+        d = r.json()
+        try:
+            parts = d["candidates"][0]["content"]["parts"]
+            return "".join(p.get("text", "") for p in parts) or "(无回复)"
+        except Exception:
+            raise RuntimeError(f"Gemini 返回格式异常: {str(d)[:200]}")
+
+    b64 = await asyncio.to_thread(_encode_media_file, audio_path)
+    last = msgs[idx]
+    text = last.get("content") if isinstance(last.get("content"), str) else ""
+    msgs[idx] = {"role": "user", "content": [
+        {"type": "input_audio",
+         "input_audio": {"data": b64, "format": audio_format(audio_path)}},
+        {"type": "text", "text": text},
+    ]}
+
+    async def _call():
+        async with AsyncOpenAI(api_key=profile.api_key, base_url=profile.api_base) as client:
+            return await client.chat.completions.create(
+                model=profile.name,
+                messages=msgs,
+                timeout=300,
+                extra_headers=profile.extra_headers or None,
+                extra_body=profile.extra_body or None,
+            )
+
+    resp = await _with_retry(_call)
+    return resp.choices[0].message.content or "(无回复)"
