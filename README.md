@@ -582,7 +582,7 @@ bot：《原神》4.2 前瞻直播，主要看点：…        ← 完成时（�
 | 配置 | 默认 | 说明 |
 |------|------|------|
 | `async_analyze` | **开** | 首次分析后台执行。关闭则工具等分析完再返回（会受框架工具超时制约，不建议） |
-| `async_followup` | **关** | 追问也后台执行。追问复用内存拼图、很快，默认同步即可 |
+| `async_followup` | **关** | 追问也后台执行。追问会重放首轮媒体，默认同步（软预算内返回）即可 |
 | `max_parallel_per_chat` | **3** | 每会话同时进行的分析任务上限（**追问不计入**） |
 | `max_parallel_global` | **6** | 全局上限，0=不限 |
 | `queue_timeout_sec` | **600** | 排队上限，超时告知「未执行」（不静默丢失） |
@@ -642,7 +642,7 @@ python3 tests/audit_audio_v1190.py  # 34 项：音频探测/裁剪/拼接、inpu
   - **Gemini 中转自动适配**：官方端点走原生 generateContent；第三方中转自动尝试 OpenAI 兼容 `video_url` ⇄ 原生（按 base+model 记忆成功路径）；**假成功校验**（prompt_tokens 过低 = 中转丢了视频 → 换路径/降级）；429/5xx/超时自动重试 2 次。
   - **上传**：默认只留 litterbox（x0.at 实测不可用已移出默认）；连接超时 6s、单 host 60s、失败熔断 10 分钟。
   - **新配置**：`native_lazy_frames`、`scene_detect`、`compress_before_frames`、`audio_chunk_parallel`、`audio_chunk_sec`、`native_base64_max_mb`、`bili_download_parallel_parts`；旧键 `upload_compress_over_mb` 合并进 `native_base64_max_mb`（旧键不再读取）。
-  - **会话级追问（真正的多模态对话）**：追问 messages = 首轮原样（媒体+文字）+ 首轮结论 + 历史问答 + 本次问题（无 system、不再拼「之前: analysis[:500]」）；native 首轮视频按首轮传输方式重放（base64 / B站直链 / 上传链接），frames 用拼图；`need_frames=true` 只做**额外补充**（可配 start_sec/end_sec 只抽某段）；音频会话同构；session_id 归属校验；实测前缀缓存命中约 98%。
+  - **会话级追问（真正的多模态对话）**：追问 messages = 首轮原样（媒体+文字）+ 首轮结论 + 历史问答 + 本次问题（无 system、不再拼「之前: analysis[:500]」）；native 首轮视频按首轮传输方式重放（base64 / B站直链 / 上传链接），frames 用拼图；`need_frames=true` 只做**额外补充**（可配 start_sec/end_sec 只抽某段）；音频会话同构；`session_id` 全局唯一、允许跨会话/子代理使用；实测前缀缓存命中约 98%。
   - 测试：新增 `tests/audit_perf_v120.py`（67 项）；修掉 2 个固定 sleep 的竞态测试。
 - **1.19.0** — **从「视频理解」扩展为「音视频理解」：单独的音频也能被模型听见**
   - 新的音频来源：`Record`（QQ/TG 语音、音乐，常见 base64）与音频文件 `File`（QQ 群/私聊文件、TG 文档，按 mime/扩展名识别，pdf/zip 不算）。
