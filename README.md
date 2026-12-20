@@ -11,7 +11,7 @@ KiraAI 音视频理解插件：自动检测 QQ 视频与**纯音频**消息，�
 5. **三级抽帧** — 场景变化帧 → I 帧 → 均匀补帧，信息密度最大化
 6. **拼图 + 时间戳标注** — 每帧标注 `MM:SS.mmm [I/P] #N`，多帧合成拼图，按时间顺序排列
 7. **多模型路由** — 4 组独立配置（`frames` 与 `native` **严格隔离**，frames 组绝不会有 video_url），按优先级 + 时长自动选择；`native`（传视频）或 `frames`（传拼图）。**可以按名字指定**：「用 Agnes 抽帧分析」→ bot 传 `model="Agnes"` 即可
-8. **会话管理（真·会话级）** — 首轮分析 + 后续追问（`session_id`），新视频自动切换会话；**追问是同一会话的多轮对话**：每次把「视频资料(system) + 首轮问答 + 之前的追问问答」作为 messages 发给同一模型组；默认纯文字作答，`need_frames=true` 才把关键帧拼图作为补充材料附上；会话保留 30 分钟（`session_ttl_minutes`）且只属于创建它的聊天；**模型粘性**（追问默认沿用首次分析用的模型组）
+8. **会话管理（真·会话级多模态）** — 首轮分析 + 后续追问（`session_id`）：追问就是把**首轮媒体**（native=视频 / frames=关键帧拼图）+ 首轮结论 + 历史问答 + 新问题作为 messages 再发一次（媒体始终在历史里，前缀稳定能命中厂商前缀缓存）；`need_frames=true` 可额外补某一段时间的帧；会话保留 30 分钟（`session_ttl_minutes`）且只属于创建它的聊天；**模型粘性**（追问默认沿用首次分析用的模型组）
 9. **时间段分析** — bot 可指定只看第 N~M 秒，支持一次多段（最多 5 段、每段 ≤300 秒）
 10. **B 站能力** — 链接自动下载发送（0 token）、搜索、AI 总结优先、按质量下载、html5 直链直传；**发送视频对 QQ / QQ 官方 / Telegram / Discord / 微信 / WebChat 等所有声明支持 `video` 的适配器开放**（B 站动态这类纯文本适配器会明确提示不支持）
 11. **纯音频理解（v1.19.0）** — 单独的音频（QQ 语音/音乐文件、Telegram 语音、本地 mp3 等）同样会被缓存并可交给**能听音频**的模型组分析：`native` 组走 `input_audio`（Gemini 走原生 `inline_data`），`frames` 组会被**硬拦截**（纯视觉模型不会收到音频）。音频用**独立的提示词**（不要求描述画面），时间段分析支持多段拼接，追问同样占并发槽。
@@ -421,27 +421,30 @@ analyze_video(session_id="abc123", segments=[[10,30],[100,130]])   # 一次多�
 - 限制与视频一致（≤5 段、每段 ≤300 秒），超出音频时长自动截断
 - 音频追问同样是**会话级多轮 messages**（历史问答 + 本次问题；同一段音频会附在最后一条 user 上，可反复听）
 
-## 会话级追问（messages 历史）
+## 会话级追问（真正的多模态对话）
 
-首轮分析返回 `session_id`；在保留期内（`session_ttl_minutes`，默认 30 分钟，每次追问续期）可**持续追问**，就是一段正常的多轮对话：
+首轮分析返回 `session_id`；在保留期内（`session_ttl_minutes`，默认 30 分钟，每次追问续期）可**持续追问**——每次追问发给同一模型组的 messages 就是一段多轮对话，**首轮发去的媒体原样留在历史里**：
 
 ```
-每次追问发给同一模型组的 messages：
-[system]    【视频资料】时长/分辨率 + 语音转写
-[user]      首轮问题（如「请完整分析这段视频」）
-[assistant] 首轮分析结论（完整，不再截 500 字）
-[user]      追问 1
-[assistant] 回答 1
-[user]      追问 2 ← need_frames=true 时 content = [build_meta 文本, 拼图×N, 问题]
+[user]      首轮原样：媒体 + 文本（default_prompt + 语音转写 + 首轮问题）
+              · native 组：video_url（跟随首轮实际传输方式：base64 / B站直链 / 上传链接）
+              · frames 组：image_url ×N 关键帧拼图（+ build_meta 文本）
+[assistant] 首轮分析结论
+[user]      追问 1 …
+[assistant] …
+[user]      本次追问（need_frames=true 时 content 追加 [补充说明文本, image_url×K, 问题]）
 ```
 
-- 不再拼「之前: analysis[:500]」——首轮结论就是历史里的 assistant 消息
-- 默认 `need_frames=false`：纯文字（system 资料 + 历史 + 问题），**不抽帧、不发图**
-- `need_frames=true`：把拼图当**补充材料**附在这一轮的 user 消息里（没有拼图就现抽一次，之后复用）
-- 前缀稳定（system + 首轮问答 + 已有历史都不变）→ 对厂商的 prompt 前缀缓存最友好
+- **媒体一直在历史里**（与 KiraAI 框架的原生多模态、以及所有多模态对话一致）：每轮追问把首轮那条 user 消息（含视频或拼图）连同后面的问答一起重发；没有 system 消息——转写和提示词都在首轮 user 文本里
+- 前缀（首轮 user + assistant）**稳定不变** → 能命中厂商的 **prompt 前缀缓存**：实测 GLM-5.3-flash（opencode）从第 2 轮起 `cached_tokens ≈ 30240 / 30827`（约 98%）
+- **`need_frames=true` 只是「额外补充」**：给本次追问补一批更具体的帧，附在本次 user 消息里（不替换历史里的首轮媒体）
+  - 不给时间范围 → 补全片拼图（会话已有就用，没有就现抽一次）
+  - 配合 `start_sec`/`end_sec` 或 `segments` → 只抽那几段
+  - `need_frames=false`（默认）→ 不额外抽帧、不发新图
+- 首轮媒体拿不到时（文件被清 / 直链失效）自动退回**纯文字首轮**（同一段文字、无媒体），仍可追问
 - 历史保留最近 40 轮（`add_turn` 自动裁剪；首轮结论单独存在 `analysis` 里不受影响）
 - 会话**只属于创建它的聊天**：跨会话传 session_id 会被拒绝（不会串上下文）
-- 音频会话同构：messages 一样，音频由调用层附在最后一条 user 上（OpenAI `input_audio` / Gemini 原生 `inline_data`）
+- 音频会话同构：首轮文字（音频提示词 + 时长/声道/采样率元信息 + 首轮问题）→ 结论 → 历史 → 本次问题；音频由调用层附在最后一条 user 消息（OpenAI `input_audio` / Gemini 原生 `inline_data` 多轮），每轮都重新附上
 - 模型粘性不变：追问默认沿用首次分析用的模型组；显式传 `model` 会切到新组并记住
 
 ## 模型接口能力（重要）
@@ -639,7 +642,7 @@ python3 tests/audit_audio_v1190.py  # 34 项：音频探测/裁剪/拼接、inpu
   - **Gemini 中转自动适配**：官方端点走原生 generateContent；第三方中转自动尝试 OpenAI 兼容 `video_url` ⇄ 原生（按 base+model 记忆成功路径）；**假成功校验**（prompt_tokens 过低 = 中转丢了视频 → 换路径/降级）；429/5xx/超时自动重试 2 次。
   - **上传**：默认只留 litterbox（x0.at 实测不可用已移出默认）；连接超时 6s、单 host 60s、失败熔断 10 分钟。
   - **新配置**：`native_lazy_frames`、`scene_detect`、`compress_before_frames`、`audio_chunk_parallel`、`audio_chunk_sec`、`native_base64_max_mb`、`bili_download_parallel_parts`；旧键 `upload_compress_over_mb` 合并进 `native_base64_max_mb`（旧键不再读取）。
-  - **会话级追问**：追问改为多轮 messages（system 视频资料 + 首轮问答 + 之前问答），不再硬拼「之前: analysis[:500]」；默认纯文字不抽帧不发图，`need_frames=true` 才把拼图当补充材料；音频会话同构（音频附在最后一条 user）；session_id 归属校验（防跨会话串用）。
+  - **会话级追问（真正的多模态对话）**：追问 messages = 首轮原样（媒体+文字）+ 首轮结论 + 历史问答 + 本次问题（无 system、不再拼「之前: analysis[:500]」）；native 首轮视频按首轮传输方式重放（base64 / B站直链 / 上传链接），frames 用拼图；`need_frames=true` 只做**额外补充**（可配 start_sec/end_sec 只抽某段）；音频会话同构；session_id 归属校验；实测前缀缓存命中约 98%。
   - 测试：新增 `tests/audit_perf_v120.py`（67 项）；修掉 2 个固定 sleep 的竞态测试。
 - **1.19.0** — **从「视频理解」扩展为「音视频理解」：单独的音频也能被模型听见**
   - 新的音频来源：`Record`（QQ/TG 语音、音乐，常见 base64）与音频文件 `File`（QQ 群/私聊文件、TG 文档，按 mime/扩展名识别，pdf/zip 不算）。

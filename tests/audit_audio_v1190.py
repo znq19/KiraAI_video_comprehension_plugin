@@ -257,10 +257,11 @@ async def plugin_flow(root):
     r2 = await inst._tool_analyze(ev, session_id=sid0, question="再具体点")
     await _wait_until(lambda: len(chat_calls) >= 1)
     _cm = chat_calls[-1][2] if chat_calls else []
-    check("音频追问走会话级 messages（system + 首轮问答 + 追问）",
-          len(chat_calls) == 1 and len(_cm) >= 4 and _cm[0].get("role") == "system"
-          and _cm[1].get("role") == "user" and _cm[2].get("role") == "assistant"
-          and _cm[-1].get("role") == "user" and _cm[-1].get("content") == "再具体点",
+    check("音频追问走会话级 messages（首轮文字 + 结论 + 追问，无 system）",
+          len(chat_calls) == 1 and len(_cm) >= 3 and _cm[0].get("role") == "user"
+          and _cm[1].get("role") == "assistant"
+          and _cm[-1].get("role") == "user" and _cm[-1].get("content") == "再具体点"
+          and all(m.get("role") != "system" for m in _cm),
           str(_cm)[:160])
     check("音频追问返回结果文本", "🤖" in r2 or "已开始" in r2 or "已排队" in r2, repr(r2[:120]))
     check("音频追问不额外占并发槽", inst._running_count(ev.session.sid) == 0,

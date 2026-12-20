@@ -679,21 +679,13 @@ async def cleanup_coverage_checks():
 # ── J. 会话级追问（messages 历史 / need_frames / 音频） ──────
 
 async def session_followup_checks(root):
-    print("\n── J. 会话级追问（messages 历史 / need_frames / 音频） ──")
+    print("\n── J. 会话级追问（首轮媒体重放 / need_frames 补帧 / 音频） ──")
     inst, mm = sc.build_plugin(str(root / "j"), {})
     inst.other_cache_dir = str(root / "j" / "cache"); os.makedirs(inst.other_cache_dir, exist_ok=True)
     inst._profiles = [llm_proxy.ModelProfile(group=1, enabled=True, name="m",
                         api_base="https://x/v1", api_key="k", mode="frames", priority=1,
                         max_video_sec=600, label="M")]
     v = make_video(root / "j" / "v.mp4", seconds=2)
-    sess = mm.VideoSession("sj", "sid", "local", str(v))
-    sess.duration = 2.0
-    sess.analysis = "首轮结论"
-    sess.first_question = "请完整分析这段视频"
-    sess.transcript_doc = "【视频语音转写】\n[00:00.000 → 00:02.000] 你好"
-    sess.compressed_path = str(v)
-    sess.grids_base64 = []
-    inst._register_session(sess, "sid")
 
     calls = []
 
@@ -704,31 +696,97 @@ async def session_followup_checks(root):
     mm.analyze_chat = fake_chat
     inst._followup.__globals__["analyze_chat"] = fake_chat
 
+    # ① native 会话：首轮视频（base64）在历史里原样重放
+    sess = mm.VideoSession("sj", "sid", "local", str(v))
+    sess.duration = 2.0
+    sess.analysis = "首轮结论"
+    sess.first_question = "请完整分析这段视频"
+    sess.transcript_doc = "【视频语音转写】\n[00:00.000 → 00:02.000] 你好"
+    sess.compressed_path = str(v)
+    sess.grids_base64 = []
+    sess.first_media_kind = "native"; sess.first_media_mode = "base64"
+    inst._register_session(sess, "sid")
+
     r = await inst._followup(sess, "他说了什么")
     m = calls[-1]
-    check("追问：messages = system 资料 + 首轮问答 + 本次问题",
-          len(m) == 4 and m[0]["role"] == "system" and "视频语音转写" in m[0]["content"]
-          and m[1] == {"role": "user", "content": "请完整分析这段视频"}
-          and m[2] == {"role": "assistant", "content": "首轮结论"}
-          and m[3] == {"role": "user", "content": "他说了什么"}, str(m)[:200])
-    check("追问：默认不抽帧/不带图（grids 仍为空）",
-          sess.grids_base64 == [] and "答复" in r, f"grids={len(sess.grids_base64)}")
+    c0 = m[0].get("content") if m else None
+    check("追问 messages：首轮 user 带原媒体(video_url)+文本；assistant=首轮结论；无 system",
+          len(m) == 3 and m[0]["role"] == "user" and isinstance(c0, list)
+          and c0[0].get("type") == "video_url"
+          and c0[0]["video_url"]["url"].startswith("data:video/mp4;base64,")
+          and c0[-1].get("type") == "text"
+          and "视频语音转写" in c0[-1]["text"] and "请完整分析这段视频" in c0[-1]["text"]
+          and m[1] == {"role": "assistant", "content": "首轮结论"}
+          and m[2] == {"role": "user", "content": "他说了什么"}
+          and all(x.get("role") != "system" for x in m), str(m)[:200])
+    check("追问：默认不额外抽帧（grids 仍为空）", sess.grids_base64 == [] and "答复" in r)
 
-    r2 = await inst._followup(sess, "画面里有什么", need_frames=True)
+    r2 = await inst._followup(sess, "这段画面", need_frames=True, frame_ranges=[(0.0, 1.0)])
+    check("need_frames 追问返回结果", "答复" in r2, r2[:60])
     m2 = calls[-1]
     last = m2[-1]
-    check("追问 need_frames=true → 附拼图 + build_meta 段",
+    check("need_frames=true + 范围 → 只抽该段的补充帧（附在本次 user 消息）",
           isinstance(last.get("content"), list)
           and any(p.get("type") == "image_url" for p in last["content"])
-          and any(p.get("type") == "text" and "【视频帧分析】" in p.get("text", "")
-                  for p in last["content"]), str(last)[:160])
-    check("追问：history 自动带上（上一轮问答在 messages 里）",
-          any(x.get("role") == "assistant" and "答复" in str(x.get("content")) for x in m2)
-          and len(m2) == 6 and [x["role"] for x in m2] ==
-          ["system", "user", "assistant", "user", "assistant", "user"],
+          and last["content"][-1].get("type") == "text"
+          and last["content"][-1]["text"] == "这段画面", str(last)[:200])
+    check("history 自动带上（上一轮问答在 messages；首轮媒体仍在）",
+          [x["role"] for x in m2] == ["user", "assistant", "user", "assistant", "user"]
+          and isinstance(m2[0].get("content"), list)
+          and any(x.get("role") == "assistant" and x.get("content") == "答复" for x in m2),
           str([x.get("role") for x in m2]))
 
-    # 音频会话：同一套 messages 结构（音频由 analyze_audio_chat 附到最后一条 user）
+    # ② frames 会话：首轮拼图在历史里
+    fv = make_video(root / "j" / "fv.mp4", seconds=2)
+    fsess = mm.VideoSession("sf", "sid", "local", str(fv))
+    fsess.duration = 2.0; fsess.analysis = "帧结论"; fsess.first_question = "请完整分析这段视频"
+    fsess.compressed_path = str(fv)
+    fsess.grids_base64 = ["data:image/jpeg;base64,AAAA"]
+    fsess.first_media_kind = "frames"; fsess.first_media_mode = "frames"
+    inst._register_session(fsess, "sid")
+    calls.clear()
+    await inst._followup(fsess, "画面里有什么")
+    mf = calls[-1]
+    check("frames 会话：首轮拼图（image_url）在历史里",
+          isinstance(mf[0].get("content"), list)
+          and any(p.get("type") == "image_url" for p in mf[0]["content"]),
+          str(mf[0])[:160])
+
+    # ③ native 重放方式跟随首轮：direct → B站直链；upload → host_url
+    dsess = mm.VideoSession("sd", "sid", "bilibili", "https://www.bilibili.com/video/BVx")
+    dsess.duration = 2.0; dsess.analysis = "直链结论"; dsess.first_question = "q"
+    dsess.bvid = "BVx"; dsess.cid = 1; dsess.compressed_path = str(v)
+    dsess.first_media_kind = "native"; dsess.first_media_mode = "direct"
+    inst._register_session(dsess, "sid")
+    orig_direct = mm.get_bili_direct_url
+
+    async def fake_direct(*a, **k):
+        return "https://bilivideo.example/x.mp4", 16, 1000
+
+    mm.get_bili_direct_url = fake_direct
+    try:
+        calls.clear()
+        await inst._followup(dsess, "q2")
+        md = calls[-1]
+        check("native 重放跟随首轮方式：direct → video_url 用 B站直链",
+              md[0]["content"][0]["video_url"]["url"] == "https://bilivideo.example/x.mp4",
+              str(md[0])[:160])
+    finally:
+        mm.get_bili_direct_url = orig_direct
+
+    usess = mm.VideoSession("su", "sid", "local", str(v))
+    usess.duration = 2.0; usess.analysis = "上传结论"; usess.first_question = "q"
+    usess.compressed_path = str(v); usess.host_url = "https://litter.example/up.mp4"
+    usess.first_media_kind = "native"; usess.first_media_mode = "upload"
+    inst._register_session(usess, "sid")
+    calls.clear()
+    await inst._followup(usess, "q2")
+    mu = calls[-1]
+    check("native 重放跟随首轮方式：upload → video_url 用 host_url",
+          mu[0]["content"][0]["video_url"]["url"] == "https://litter.example/up.mp4",
+          str(mu[0])[:160])
+
+    # ④ 音频会话：无 system；首轮文字 + 结论 + 追问（音频由 analyze_audio_chat 附在最后一条 user）
     wav = root / "j" / "a.wav"
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
                     "sine=frequency=440:sample_rate=16000", "-t", "1", str(wav)],
@@ -737,6 +795,7 @@ async def session_followup_checks(root):
     asess.duration = 1.0
     asess.analysis = "音频结论"
     asess.first_question = "请分析这段音频"
+    asess.doc_context = "【音频理解】以下是一段音频：\n总时长: 1.0秒"
     acalls = []
 
     async def fake_achat(profile, path, messages):
@@ -746,13 +805,14 @@ async def session_followup_checks(root):
     inst._audio_followup.__globals__["analyze_audio_chat"] = fake_achat
     ra = await inst._followup(asess, "说了什么")
     am = acalls[-1][1] if acalls else []
-    check("音频追问：messages 结构一致（system 资料 + 首轮问答 + 问题）",
-          len(am) == 4 and am[0]["role"] == "system" and "音频" in am[0]["content"]
-          and am[1]["role"] == "user" and am[2]["role"] == "assistant"
+    check("音频追问：无 system；首轮文字 + 结论 + 追问",
+          len(am) == 3 and am[0]["role"] == "user" and isinstance(am[0]["content"], str)
+          and "音频" in am[0]["content"]
+          and am[1] == {"role": "assistant", "content": "音频结论"}
           and am[-1] == {"role": "user", "content": "说了什么"}, str(am)[:200])
     check("音频追问返回结果", "音频答复" in ra, ra[:60])
 
-    # 会话归属：别的聊天拿同一个 session_id 会被拒（不会串上下文）
+    # ⑤ 会话归属：别的聊天拿同一个 session_id 会被拒（不会串上下文）
     class _OtherEv:
         def __init__(self):
             self.session = types.SimpleNamespace(sid="qq:dm:other")

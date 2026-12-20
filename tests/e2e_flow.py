@@ -113,13 +113,15 @@ async def main():
     sc.check("E2E 追问同步返回（<1s）", dt2 < 1.0, f"{dt2*1000:.1f}ms")
     sc.check("E2E 追问结果直接给出", "卡池安排" in ret2)
     _m = seen_msgs[-1] if seen_msgs else []
-    sc.check("E2E 追问走会话级 messages（system 资料 + 首轮问答 + 追问）",
-             len(_m) >= 4 and _m[0].get("role") == "system"
-             and any(x.get("role") == "assistant" for x in _m)
+    sc.check("E2E 追问是会话级 messages（首轮带媒体 + 结论 + 本次问题）",
+             len(_m) >= 3 and _m[0].get("role") == "user"
+             and isinstance(_m[0].get("content"), list)
+             and any(p.get("type") == "image_url" for p in _m[0]["content"])
+             and _m[1].get("role") == "assistant"
              and _m[-1].get("role") == "user" and _m[-1].get("content") == "5:10 那段再讲讲",
              str(_m)[:200])
-    sc.check("E2E 默认追问不带图（need_frames=false）",
-             not any(isinstance(x.get("content"), list) for x in _m), str(_m)[:160])
+    sc.check("E2E 默认追问不做额外补帧（最后一条 user 是纯文本）",
+             isinstance(_m[-1].get("content"), str) if _m else False, str(_m)[-1:])
     sc.check("E2E 追问不发通告", len(notices) == 1, f"n={len(notices)}")
 
     print("\n── ④ 重复调用防护 ──")

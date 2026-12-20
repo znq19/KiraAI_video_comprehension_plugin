@@ -171,7 +171,7 @@ class VideoSession:
         "history", "last_interact", "bili_ai_summary",
         "host_url", "transcript_doc", "model_tag",
         "bvid", "cid", "transcript_ref",
-        "first_question", "doc_context",
+        "first_question", "doc_context", "first_media_kind", "first_media_mode",
     )
     def __init__(self, session_id, sid, source, source_url):
         self.session_id = session_id
@@ -201,6 +201,8 @@ class VideoSession:
         self.transcript_ref = ""    # 首次转写用的文件路径（时间段分析复用，避免重复 ASR）
         self.first_question = ""    # 首轮问题（会话级追问的对话第 1 轮）
         self.doc_context = ""       # 额外资料文本（音频元信息；视频一般留空）
+        self.first_media_kind = ""  # 首轮给模型的媒体：native(视频) / frames(拼图) / audio / none
+        self.first_media_mode = ""  # 首轮实际传输方式：base64 / direct(B站直链) / upload(上传链接) / frames / audio
 
     def is_stale(self, ttl: int) -> bool:
         return time.time() - self.last_interact > ttl * 60
@@ -3646,9 +3648,10 @@ class VideoComprehensionPlugin(BasePlugin):
                      "你这时只要告诉用户「正在看，稍等一下」即可，**绝对不要猜测或编造视频内容**；"
                      "分析完成后系统会把结果送给你，那时再正式回答用户。"
                      "追问（带 session_id）是同步的，直接拿结果回答即可。"
-                     "追问是同一会话的**连续对话**：系统会带上这个会话的历史（首轮分析结论 + 之前的追问问答）和视频资料（语音转写）——"
-                     "默认纯文字作答（不抽帧、不发图，快且省）；如果问题涉及画面细节（画面里有什么、某人的长相/穿着、屏幕上的字、动作…），"
-                     "传 need_frames=true 才会附上关键帧画面；如果文字回答里出现「需要看图」，就带 need_frames=true 把同一个问题再问一次。"
+                     "追问是同一会话的**连续对话**：每次都会带上这个会话的历史——首轮发去的媒体（native 组是视频、frames 组是关键帧拼图）、"
+                     "首轮分析结论和之前的追问问答，和多模态对话一样可以直接顺着问画面细节，不用重复分析。"
+                     "想额外看某一时段的画面，传 need_frames=true 会在本次追问里**补充**关键帧（默认补全片拼图）；"
+                     "配合 start_sec/end_sec（或 segments）只抽那几段；不传 need_frames 就不会额外抽帧。"
                      "用户指定了模型（如「用 Agnes 分析」）就传 model=那个名字；"
                      "**同一次对话里后续的每次调用（包括追问）都要继续带上同一个 model**，"
                      "否则会退回默认模型组、可能答非所问。"
@@ -3662,7 +3665,7 @@ class VideoComprehensionPlugin(BasePlugin):
                 "deep_analysis": {"type": "boolean", "description": "深度视觉分析", "default": False},
                 "local_path": {"type": "string", "description": "本地视频路径"},
                 "session_id": {"type": "string", "description": "追问用session_id"},
-                "need_frames": {"type": "boolean", "description": "追问时是否附带画面帧（默认 false：只用会话历史 + 文字资料）；问题涉及画面细节时传 true", "default": False},
+                "need_frames": {"type": "boolean", "description": "追问时是否【额外补充】画面帧（默认 false：首轮的媒体已经在会话历史里，不额外抽帧）；可配合 start_sec/end_sec 只抽某一段", "default": False},
                 "model": {"type": "string", "description": "指定用哪个模型组（填别名/模型名/组号，如 \"Agnes\"）；不填则按优先级自动选"},
                 "start_sec": {"type": "number", "description": "只分析从第几秒开始（数字秒）", "default": 0},
                 "end_sec": {"type": "number", "description": "分析到第几秒结束；传 0 = 到视频结尾", "default": 0},
@@ -3712,6 +3715,11 @@ class VideoComprehensionPlugin(BasePlugin):
                 return (f"⚠️ session_id={session_id} 不属于当前会话"
                         f"（请回到创建它的那个聊天里追问）")
             self._register_session(sess, sid)
+            if question and need_frames:
+                # 追问 + 额外补帧：这里的 segs 只是「补帧的范围」（不是新的时间段分析）
+                return await self._submit_or_run(
+                    sid, "followup", question=question, model_spec=profile_spec,
+                    sess=sess, title=sess.title, need_frames=True, frame_ranges=segs)
             if segs:
                 # 时间段分析要重新抽帧 → 按首次分析处理（占并发槽、可异步）
                 return await self._submit_or_run(
@@ -3723,7 +3731,7 @@ class VideoComprehensionPlugin(BasePlugin):
                 # 所以照样占并发槽，避免一个群连问多个音频把 CPU/带宽打满。
                 return await self._submit_or_run(
                     sid, "followup", question=question, model_spec=profile_spec,
-                    sess=sess, title=sess.title, need_frames=bool(need_frames))
+                    sess=sess, title=sess.title)
             return (f"📌 session_id={session_id}\n🤖 {sess.analysis_model}\n"
                     f"{self._link_line(sess.host_url)}━━━\n{sess.analysis[:500]}\n━━━\n"
                     f"追问用 session_id=\"{session_id}\"")
@@ -3985,7 +3993,8 @@ class VideoComprehensionPlugin(BasePlugin):
             task.progress = "正在回答追问"
             task.session_id = sess.session_id if sess else ""
             if kw.get("need_frames"):
-                return await self._followup(sess, question, model_spec, need_frames=True)
+                return await self._followup(sess, question, model_spec, need_frames=True,
+                                            frame_ranges=kw.get("frame_ranges"))
             return await self._followup(sess, question, model_spec)
         if kind == "segment":
             task.progress = "正在按时间段抽帧分析"
@@ -4201,6 +4210,7 @@ class VideoComprehensionPlugin(BasePlugin):
         result += f"\n━━━\n💡 追问用 session_id=\"{sess_id}\""
         sess.analysis = result; sess.analysis_model = "B站AI总结"; sess.analysis_mode = "AI_summary"
         sess.first_question = "请分析这个视频"
+        sess.first_media_kind = "none"; sess.first_media_mode = "none"
         sess.doc_context = f"【视频资料】{info.get('title','')} | 时长: {info.get('duration',0)}s"
         return result
 
@@ -4335,6 +4345,7 @@ class VideoComprehensionPlugin(BasePlugin):
         sess.analysis_model = f"{profile.name} (audio)"
         sess.analysis_mode = "native_audio"
         sess.first_question = (question or "").strip() or "请分析这段音频"
+        sess.first_media_kind = "audio"; sess.first_media_mode = "audio"
         sess.doc_context = meta if isinstance(meta, str) else ""
         sess.model_tag = profile.label or str(profile.group)
         self._register_session(sess, sid)
@@ -4504,6 +4515,19 @@ class VideoComprehensionPlugin(BasePlugin):
             bili_cid=_cid())
         sess.analysis = analysis; sess.analysis_model = label; sess.analysis_mode = profile.mode
         sess.first_question = (question or "").strip() or "请完整分析这段视频"
+        # 首轮媒体类型 + 传输方式（追问重放首轮时按原样重建）
+        if profile.mode != "native" or "→frames" in (label or ""):
+            sess.first_media_kind = "frames"; sess.first_media_mode = "frames"
+        else:
+            sess.first_media_kind = "native"
+            if "base64" in (label or ""):
+                sess.first_media_mode = "base64"
+            elif "B站直链" in (label or ""):
+                sess.first_media_mode = "direct"
+            elif "native URL" in (label or ""):
+                sess.first_media_mode = "upload"
+            else:
+                sess.first_media_mode = "base64"
         sess.model_tag = profile.label or str(profile.group)   # 记住，供追问沿用
         if host_url:
             sess.host_url = host_url
@@ -4929,57 +4953,196 @@ class VideoComprehensionPlugin(BasePlugin):
             logger.info("[VC] 追问补算拼图失败: %s", e)
             return False
 
-    def _doc_context(self, sess) -> str:
-        """会话级「视频/音频资料」文本（追问 messages 的 system 段）：时长 + 分辨率 + 转写。"""
-        if (sess.source or "") == "audio":
-            return (sess.doc_context
-                    or f"【音频资料】时长: {float(sess.duration or 0):.1f}s")
-        dims = ""
-        if getattr(sess, "width", 0) and getattr(sess, "height", 0):
-            dims = f" | 分辨率: {int(sess.width)}×{int(sess.height)}"
-        doc = f"【视频资料】时长: {float(sess.duration or 0):.1f}s{dims}"
+    # ── 会话级追问（多轮的 messages：首轮媒体原样重放 + 历史问答） ──
+
+    def _first_turn_text(self, sess) -> str:
+        """首轮分析发给模型的文字（default_prompt + 转写 + 首轮问题）——重放时原样复现。"""
+        ask = self.default_prompt
         td = (sess.transcript_doc or "").strip()
         if td:
-            doc += "\n\n" + td
-        extra = (sess.doc_context or "").strip()
-        if extra:
-            doc += "\n\n" + extra
-        return doc
+            ask = f"{ask}\n\n{td}"
+        fq = (getattr(sess, "first_question", "") or "").strip() or "请完整分析这段视频"
+        return f"{ask}\n\n{fq}"
 
-    def _followup_messages(self, sess, question: str, frames=None) -> list:
-        """把会话拼成一段 messages 对话：system 资料 + 首轮问答 + 历史追问 + 本次问题。
+    async def _first_video_url(self, sess) -> str:
+        """按首轮实际传输方式重建 native 会话的视频素材（失败按 fallback 链兜底）。
 
-        frames 非空（need_frames=true）时，把拼图作为「这一轮的补充材料」放进最后一条 user。
+        first_media_mode: base64 / direct(B站直链) / upload(上传链接)
         """
-        msgs = [{"role": "system", "content": self._doc_context(sess)}]
-        fq = (getattr(sess, "first_question", "") or "").strip()
-        if not fq:
-            fq = "请分析这段音频" if (sess.source or "") == "audio" else "请完整分析这段视频"
-        if sess.analysis:
-            msgs.append({"role": "user", "content": fq})
+        mode = (getattr(sess, "first_media_mode", "") or "base64").lower()
+
+        async def _direct():
+            if not (getattr(sess, "bvid", "") and self.bili_direct_url):
+                return ""
+            u, _q, _ms = await get_bili_direct_url(sess.bvid, sess.cid,
+                                                   self.bili_cookie, self.dl_timeout)
+            return u or ""
+
+        def _upload():
+            return (sess.host_url or "").strip()
+
+        async def _base64():
+            p = sess.compressed_path or ""
+            if not p or not os.path.isfile(p):
+                return ""
+            if os.path.getsize(p) / (1024 * 1024) > float(self.native_base64_max_mb or 20):
+                return ""
+            b64 = await asyncio.to_thread(_b64_file, p)
+            return "data:video/mp4;base64," + b64
+
+        order = {
+            "direct": [_direct, _upload, _base64],
+            "upload": [_upload, _direct, _base64],
+            "base64": [_base64, _direct, _upload],
+        }.get(mode, [_base64, _direct, _upload])
+        for fn in order:
+            try:
+                u = fn()
+                if asyncio.iscoroutine(u):
+                    u = await u
+                if u:
+                    return u
+            except Exception as e:
+                logger.debug("[VC] 重放首轮视频（%s）失败: %s", getattr(fn, "__name__", "?"), e)
+        return ""
+
+    async def _first_media_part(self, sess):
+        """重放首轮媒体 → messages content 段列表；拿不到返回 None。
+
+        frames：关键帧拼图（image_url）×N（内存没有就现补一次）
+        native：整段视频（video_url，按首轮传输方式重建）
+        """
+        kind = (getattr(sess, "first_media_kind", "") or
+                ("frames" if sess.grids_base64 else "native"))
+        if kind == "frames":
+            grids = list(sess.grids_base64 or [])
+            if not grids:
+                try:
+                    await self._ensure_session_grids(sess)
+                except Exception as e:
+                    logger.debug("[VC] 重放首轮拼图失败: %s", e)
+                grids = list(sess.grids_base64 or [])
+            if not grids:
+                return None
+            meta = build_meta(sess.duration, sess.total_frames, len(grids),
+                              sess.scene_count, sess.timestamps)
+            parts = [{"type": "text", "text": meta}]
+            parts += [{"type": "image_url", "image_url": {"url": b, "detail": "high"}}
+                      for b in grids]
+            return parts
+        if kind == "native":
+            url = await self._first_video_url(sess)
+            if not url:
+                return None
+            return [{"type": "video_url", "video_url": {"url": url}}]
+        return None
+
+    async def _followup_first(self, sess):
+        """首轮问答的两条消息（user 带媒体 + assistant 结论）；不可用时返回 None。"""
+        if (sess.source or "") == "audio" or not sess.analysis:
+            return None
+        try:
+            parts = await self._first_media_part(sess)
+        except Exception as e:
+            logger.debug("[VC] 重放首轮媒体失败: %s", e)
+            parts = None
+        if not parts:
+            return None
+        content = parts + [{"type": "text", "text": self._first_turn_text(sess)}]
+        return [{"role": "user", "content": content},
+                {"role": "assistant", "content": sess.analysis}]
+
+    async def _supplement_frames(self, sess, ranges=None):
+        """need_frames=true：为这次追问**额外补充**画面帧 → content 段列表（拿不到 None）。
+
+        ranges=[[s,e],...] → 只抽这些时间段；None → 用全片拼图（没有就现抽）。
+        """
+        grids = []
+        meta = ""
+        try:
+            if ranges:
+                path = sess.compressed_path or ""
+                if path and os.path.isfile(path):
+                    work = os.path.join(self.other_cache_dir,
+                                        f"fupf_{uuid.uuid4().hex[:6]}")
+                    os.makedirs(work, exist_ok=True)
+                    try:
+                        res = await process_video(
+                            path, work_dir=work,
+                            max_file_mb=max(self.max_file_mb, 4096),
+                            max_duration_sec=max(self.max_duration, int(sess.duration) + 1),
+                            download_timeout=self.dl_timeout,
+                            target_frames=self.target_frames,
+                            scene_threshold=self.scene_threshold,
+                            max_per_grid=self.max_per_grid, grid_cols=self.grid_cols,
+                            cell_width=self.cell_width, cell_ratio=self.cell_ratio,
+                            segments=[[float(a), float(b)] for a, b in ranges],
+                            skip_compress=True, make_grids=True,
+                            scene_detect=self.scene_detect)
+                        if res.get("status") == "ok":
+                            grids = list(res.get("grids_base64") or [])
+                            meta = build_meta(sess.duration, res.get("total_frames", 0),
+                                              len(grids), res.get("scene_count", 0),
+                                              res.get("timestamps") or [])
+                    finally:
+                        await asyncio.to_thread(shutil.rmtree, work, ignore_errors=True)
+            else:
+                if not sess.grids_base64:
+                    try:
+                        await self._ensure_session_grids(sess)
+                    except Exception as e:
+                        logger.debug("[VC] 补充帧：补算拼图失败: %s", e)
+                grids = list(sess.grids_base64 or [])
+                if grids:
+                    meta = build_meta(sess.duration, sess.total_frames, len(grids),
+                                      sess.scene_count, sess.timestamps)
+        except Exception as e:
+            logger.info("[VC] 补充画面帧失败: %s", e)
+        if not grids:
+            return None
+        parts = [{"type": "text", "text": meta}]
+        parts += [{"type": "image_url", "image_url": {"url": b, "detail": "high"}}
+                  for b in grids]
+        return parts
+
+    def _followup_messages(self, sess, question: str, first=None, supplement=None) -> list:
+        """会话级追问的 messages：首轮（媒体+文字）+ 结论 + 历史问答 + 本次问题。
+
+        first = 首轮 user/assistant 两条消息；拿不到媒体时退回纯文字首轮（同一段文字，无媒体）。
+        supplement = need_frames 额外补充的帧 content 段（附在本次 user 消息里）。
+        不使用 system 消息（资料与提示词都在首轮 user 文本里，等价于“原样重放首轮”）。
+        """
+        msgs = []
+        if first:
+            msgs.extend(first)
+        elif sess.analysis:
+            if (sess.source or "") == "audio":
+                fq = (getattr(sess, "first_question", "") or "").strip() or "请分析这段音频"
+                text = self.audio_default_prompt
+                if (sess.doc_context or "").strip():
+                    text += "\n\n" + sess.doc_context.strip()
+                text += "\n\n" + fq
+            else:
+                text = self._first_turn_text(sess)
+            msgs.append({"role": "user", "content": text})
             msgs.append({"role": "assistant", "content": sess.analysis})
         for h in (sess.history or []):
             role = "assistant" if str(h.get("role") or "") in ("bot", "assistant") else "user"
             txt = str(h.get("text") or "").strip()
             if txt:
                 msgs.append({"role": role, "content": txt})
-        if frames:
-            meta = build_meta(sess.duration, sess.total_frames, len(frames),
-                              sess.scene_count, sess.timestamps)
-            content = [{"type": "text", "text": meta}]
-            content += [{"type": "image_url", "image_url": {"url": b, "detail": "high"}}
-                        for b in frames]
-            content.append({"type": "text", "text": question})
+        if supplement:
+            content = list(supplement) + [{"type": "text", "text": question}]
             msgs.append({"role": "user", "content": content})
         else:
             msgs.append({"role": "user", "content": question})
         return msgs
 
-    async def _followup(self, sess, question, model_spec=None, need_frames: bool = False):
-        """会话级追问：带整个对话历史（首轮问答 + 之前的追问）的 messages 再问一次。
+    async def _followup(self, sess, question, model_spec=None,
+                        need_frames: bool = False, frame_ranges=None):
+        """会话级追问：带上首轮媒体 + 整个对话历史，再问一次。
 
-        - 默认（need_frames=False）：纯文字（system 视频资料 + 历史 + 问题），不抽帧、不发图
-        - need_frames=True：把拼图作为这一轮的补充材料附上（没有拼图就现抽一次）
+        need_frames=True 时**额外**给本次追问补充画面帧（frame_ranges 指定只抽哪几段）。
         """
         if not question:
             return (f"当前 session={sess.session_id}\n{self._link_line(sess.host_url)}"
@@ -5001,22 +5164,17 @@ class VideoComprehensionPlugin(BasePlugin):
         if not (sess.analysis or sess.transcript_doc):
             raise VideoAnalysisError("该会话的可用资料已过期（分析与转写都没了），请重新发送视频或重新分析")
 
-        frames = []
+        first = await self._followup_first(sess)
+        supplement = None
         if need_frames:
-            if not sess.grids_base64:
-                try:
-                    await self._ensure_session_grids(sess)
-                except Exception as e:
-                    logger.debug("[VC] 追问补算拼图失败: %s", e)
-            frames = list(sess.grids_base64 or [])
-
-        messages = self._followup_messages(sess, question, frames=frames)
+            supplement = await self._supplement_frames(sess, frame_ranges)
+        messages = self._followup_messages(sess, question, first, supplement=supplement)
         try:
             ans = await analyze_chat(profile, messages)
         except Exception as e:
             raise VideoAnalysisError(f"追问失败: {type(e).__name__}: {e}") from e
         sess.add_turn(question, ans)
-        note = "（未能取得画面，本次基于文字资料作答）\n" if (need_frames and not frames) else ""
+        note = "（未能补充画面，本次基于已有资料作答）\n" if (need_frames and not supplement) else ""
         return (f"🤖 {profile.name} | session={sess.session_id}\n"
                 f"{self._link_line(sess.host_url)}{note}━━━\n{ans}")
 
@@ -5025,7 +5183,7 @@ class VideoComprehensionPlugin(BasePlugin):
         path = sess.source_url
         if not path or not os.path.isfile(path):
             raise VideoAnalysisError("音频文件已失效（可能被缓存清理），请重新发送或重新分析")
-        messages = self._followup_messages(sess, question, frames=None)
+        messages = self._followup_messages(sess, question, first=None)
         try:
             ans = await analyze_audio_chat(profile, path, messages)
         except Exception as e:
@@ -5052,6 +5210,12 @@ def _write_bytes(path: str, data: bytes) -> None:
     """同步写文件（供 asyncio.to_thread 调用，避免大块 base64 解码卡事件循环）。"""
     with open(path, "wb") as f:
         f.write(data)
+
+
+def _b64_file(path: str) -> str:
+    """读文件并 base64（同步，供 asyncio.to_thread 调用）。"""
+    with open(path, "rb") as f:
+        return base64.b64encode(f.read()).decode("ascii")
 
 
 #: 能交给原生音频接口的扩展名（与 main.py 的 _AUDIO_EXT_RE 同源）
