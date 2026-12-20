@@ -439,13 +439,10 @@ class VideoComprehensionPlugin(BasePlugin):
         except (TypeError, ValueError):
             self.audio_chunk_sec = 60
         self.upload_max_mb = int(us.get("upload_max_mb", 200))
-        # native 内联（base64）上限 MB：≤该值优先 base64（最快），超过才走直链/上传/压缩。
-        # 兼容旧配置：没填新键时沿用旧的 upload_compress_over_mb（旧「超过才压缩」阈值）
+        # 内联 / 压缩阈值 MB：≤该值直接 base64（最快、不压缩）；>该值先压 720p 到 ≤该值。
+        # （旧的 upload_compress_over_mb 已合并进这一项，不再读取——旧配置里的残留键会被忽略）
         try:
-            raw_b64 = us.get("native_base64_max_mb")
-            if raw_b64 is None:
-                raw_b64 = us.get("upload_compress_over_mb", 20)
-            self.native_base64_max_mb = max(1, int(raw_b64 or 20))
+            self.native_base64_max_mb = max(1, int(us.get("native_base64_max_mb", 20) or 20))
         except (TypeError, ValueError):
             self.native_base64_max_mb = 20
         for _p in self._profiles:          # 把内联上限回填给模型组（llm_proxy 用）

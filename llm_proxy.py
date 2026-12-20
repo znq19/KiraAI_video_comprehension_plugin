@@ -75,7 +75,7 @@ class ModelProfile:
     __slots__ = (
         "enabled", "group", "name", "api_base", "api_key",
         "mode", "priority", "max_video_sec", "label", "native_audio",
-        "extra_headers", "extra_body", "max_tokens", "max_inline_mb",
+        "extra_headers", "extra_body", "max_inline_mb",
     )
 
     def __init__(self, group: int, enabled: bool, name: str,
@@ -85,7 +85,6 @@ class ModelProfile:
                  native_audio: bool = False,
                  extra_headers: dict | None = None,
                  extra_body: dict | None = None,
-                 max_tokens: int = 4096,
                  max_inline_mb: float = NATIVE_MAX_MB):
         self.enabled = enabled
         self.group = group
@@ -101,11 +100,6 @@ class ModelProfile:
         # 附加到每次请求的自定义头/体（OpenAI SDK 的 extra_headers / extra_body）
         self.extra_headers = extra_headers or {}
         self.extra_body = extra_body or {}
-        # 最大输出 tokens（GLM-5.3-Flash 有 reasoning_tokens，长视频可能被 4096 截断）
-        try:
-            self.max_tokens = max(256, int(max_tokens or 4096))
-        except (TypeError, ValueError):
-            self.max_tokens = 4096
         # 内联(base64)上限 MB —— 由插件配置 native_base64_max_mb 覆盖（_load_cfg 里回填）
         try:
             self.max_inline_mb = float(max_inline_mb or NATIVE_MAX_MB)
@@ -139,7 +133,6 @@ class ModelProfile:
             native_audio=bool(sec.get(f"native_audio_{group}", False)),
             extra_headers=_as_dict(sec.get(f"extra_headers_{group}")),
             extra_body=_as_dict(sec.get(f"extra_body_{group}")),
-            max_tokens=int(sec.get(f"max_tokens_{group}", 4096) or 4096),
         )
 
 
@@ -423,7 +416,7 @@ async def _openai_native_call(profile, video_path: str, question: str,
             return await client.chat.completions.create(
                 model=profile.name,
                 messages=[{"role": "user", "content": content}],
-                timeout=300, max_tokens=int(getattr(profile, "max_tokens", 4096) or 4096),
+                timeout=300,
                 extra_headers=profile.extra_headers or None,
                 extra_body=profile.extra_body or None,
             )
@@ -581,7 +574,7 @@ async def analyze_audio_native(profile: ModelProfile, audio_path: str,
             return await client.chat.completions.create(
                 model=profile.name,
                 messages=[{"role": "user", "content": content}],
-                timeout=300, max_tokens=int(getattr(profile, "max_tokens", 4096) or 4096),
+                timeout=300,
                 extra_headers=profile.extra_headers or None,
                 extra_body=profile.extra_body or None,
             )
@@ -613,7 +606,7 @@ async def analyze_frames(profile: ModelProfile, grids: list[str],
             return await client.chat.completions.create(
                 model=profile.name,
                 messages=[{"role": "user", "content": content}],
-                timeout=180, max_tokens=int(getattr(profile, "max_tokens", 4096) or 4096),
+                timeout=180,
                 extra_headers=profile.extra_headers or None,
                 extra_body=profile.extra_body or None,
             )

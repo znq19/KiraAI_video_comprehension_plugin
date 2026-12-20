@@ -7,7 +7,7 @@
   D. 转写：分段切点/偏移合并/失败回退、bili 键复用、时间段分析不重跑 ASR
   E. native 传输链：base64 → 直链 → 上传 → 压缩；懒抽帧补算；追问按需补图
   F. 上传：默认只 litterbox、熔断
-  G. llm_proxy：重试、假成功校验、Gemini 中转自动适配、max_tokens
+  G. llm_proxy：重试、假成功校验、Gemini 中转自动适配
   H. 配置：新键默认值、schema 对齐、旧键兼容
 """
 import asyncio
@@ -385,7 +385,7 @@ async def native_chain_checks(root):
     inst.bili_direct_url = True
     inst.native_base64_max_mb = 20
 
-    prof = types.SimpleNamespace(mode="native", name="m", label="L", max_tokens=1024)
+    prof = types.SimpleNamespace(mode="native", name="m", label="L")
     v = make_video(root / "e" / "v.mp4", seconds=2)
     result = {"duration": 2.0, "total_frames": 0, "grid_count": 0, "scene_count": 0,
               "timestamps": [], "grids_base64": [], "compressed_path": str(v),
@@ -531,7 +531,7 @@ async def upload_checks(root):
           f"{video_host.CONNECT_TIMEOUT}/{video_host.MAX_UPLOAD_SEC}")
 
 
-# ── G. llm_proxy：重试 / 假成功 / Gemini 适配 / max_tokens ────
+# ── G. llm_proxy：重试 / 假成功 / Gemini 适配 ───────────────
 
 async def llm_checks(root):
     print("\n── G. llm_proxy：重试 / 假成功 / Gemini 适配 ──")
@@ -624,9 +624,9 @@ async def llm_checks(root):
 
     cfg = {"section_model_1": {"enabled_1": True, "model_name_1": "m", "api_base_1": "x",
                                "api_key_1": "k", "mode_1": "native", "priority_1": 1,
-                               "max_video_sec_1": 60, "max_tokens_1": 8192}}
+                               "max_video_sec_1": 60}}
     p2 = llm_proxy.ModelProfile.from_cfg(cfg, 1)
-    check("max_tokens_N 读入 ModelProfile", p2.max_tokens == 8192, str(p2.max_tokens))
+    check("ModelProfile 不再限制 max_tokens（由模型默认）", not hasattr(p2, "max_tokens"))
 
 
 # ── H. 配置默认值 / schema 对齐 ──────────────────────────────
@@ -652,7 +652,8 @@ def config_checks():
             "section_frame": {"scene_detect": False, "compress_before_frames": True},
             "section_audio": {"audio_chunk_parallel": False, "audio_chunk_sec": 0},
         })
-        check("旧键 upload_compress_over_mb 兼容为 native 上限", inst2.native_base64_max_mb == 30)
+        check("旧键 upload_compress_over_mb 已废弃（不再读取，用默认 20）",
+              inst2.native_base64_max_mb == 20, str(inst2.native_base64_max_mb))
         check("新键可关闭", inst2.scene_detect is False and inst2.compress_before_frames is True
               and inst2.audio_chunk_parallel is False and inst2.audio_chunk_sec == 0
               and inst2.native_lazy_frames is False)
@@ -667,12 +668,12 @@ def config_checks():
               "scene_detect" in sf and "compress_before_frames" in sf
               and "audio_chunk_parallel" in sa and "audio_chunk_sec" in sa
               and "native_base64_max_mb" in su and "native_lazy_frames" in sb
-              and "max_tokens_1" in sm and "bili_download_parallel_parts" in schema["section_bili"]["fields"])
+              and "bili_download_parallel_parts" in schema["section_bili"]["fields"]
+              and "max_tokens_1" not in sm and "upload_compress_over_mb" not in su)
         check("schema 新键默认值与代码一致",
               sf["scene_detect"]["default"] is True and sf["compress_before_frames"]["default"] is False
               and sa["audio_chunk_parallel"]["default"] is True and sa["audio_chunk_sec"]["default"] == 60
               and su["native_base64_max_mb"]["default"] == 20 and sb["native_lazy_frames"]["default"] is True
-              and sm["max_tokens_1"]["default"] == 4096
               and schema["section_bili"]["fields"]["bili_download_parallel_parts"]["default"] == 12)
         # native_base64_max_mb 要回填到模型组（llm_proxy 的内联上限），否则配置 >20 无效
         inst3, _ = sc.build_plugin(tmp + "/3", {})

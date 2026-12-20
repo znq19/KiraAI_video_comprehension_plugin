@@ -207,14 +207,6 @@
         "name": "额外请求体",
         "default": {},
         "hint": "JSON 对象，会合并进请求体（OpenAI SDK 的 extra_body），用于厂商私有参数。例如 {\"enable_thinking\":true,\"thinking_budget\":4096} 或 {\"thinking\":{\"type\":\"enabled\"}}"
-      },
-      "max_tokens_1": {
-        "type": "integer",
-        "name": "最大输出 tokens",
-        "default": 4096,
-        "minimum": 256,
-        "maximum": 65536,
-        "hint": "模型单次回复上限。GLM-5.3-Flash 这类带 reasoning 的模型长回答可能被 4096 截断，可调到 8192"
       }
     }
   },
@@ -286,14 +278,6 @@
         "name": "额外请求体",
         "default": {},
         "hint": "JSON 对象，会合并进请求体（OpenAI SDK 的 extra_body），用于厂商私有参数。例如 {\"enable_thinking\":true,\"thinking_budget\":4096} 或 {\"thinking\":{\"type\":\"enabled\"}}"
-      },
-      "max_tokens_2": {
-        "type": "integer",
-        "name": "最大输出 tokens",
-        "default": 4096,
-        "minimum": 256,
-        "maximum": 65536,
-        "hint": "模型单次回复上限。GLM-5.3-Flash 这类带 reasoning 的模型长回答可能被 4096 截断，可调到 8192"
       }
     }
   },
@@ -366,14 +350,6 @@
         "name": "额外请求体",
         "default": {},
         "hint": "JSON 对象，会合并进请求体（OpenAI SDK 的 extra_body），用于厂商私有参数。例如 {\"enable_thinking\":true,\"thinking_budget\":4096} 或 {\"thinking\":{\"type\":\"enabled\"}}"
-      },
-      "max_tokens_3": {
-        "type": "integer",
-        "name": "最大输出 tokens",
-        "default": 4096,
-        "minimum": 256,
-        "maximum": 65536,
-        "hint": "模型单次回复上限。GLM-5.3-Flash 这类带 reasoning 的模型长回答可能被 4096 截断，可调到 8192"
       }
     }
   },
@@ -444,14 +420,6 @@
         "name": "额外请求体",
         "default": {},
         "hint": "JSON 对象，会合并进请求体（OpenAI SDK 的 extra_body），用于厂商私有参数。例如 {\"enable_thinking\":true,\"thinking_budget\":4096} 或 {\"thinking\":{\"type\":\"enabled\"}}"
-      },
-      "max_tokens_4": {
-        "type": "integer",
-        "name": "最大输出 tokens",
-        "default": 4096,
-        "minimum": 256,
-        "maximum": 65536,
-        "hint": "模型单次回复上限。GLM-5.3-Flash 这类带 reasoning 的模型长回答可能被 4096 截断，可调到 8192"
       }
     }
   },
@@ -714,12 +682,6 @@
         "default": 200,
         "hint": "超过此大小不尝试上传（x0.at 单文件上限 1024MB）"
       },
-      "upload_compress_over_mb": {
-        "type": "integer",
-        "name": "旧版：超过此大小先压缩(MB)",
-        "default": 20,
-        "hint": "已由「native 内联(base64)上限」取代；仅在未填新项时作为其兼容默认值读取"
-      },
       "upload_timeout_sec": {
         "type": "integer",
         "name": "上传超时(秒)",
@@ -738,11 +700,11 @@
       },
       "native_base64_max_mb": {
         "type": "integer",
-        "name": "native 内联(base64)上限(MB)",
+        "name": "内联 / 压缩阈值(MB)",
         "default": 20,
         "minimum": 1,
         "maximum": 200,
-        "hint": "≤该值优先 base64 内联（最快，实测 20MB 接近厂商上限：GLM 网关约 32MB 请求体 / Gemini 官方 20MB）；超过则走公网直连/上传/压缩"
+        "hint": "≤该值：直接 base64 内联（最快、不压缩）；>该值：先压到 720p（≤该值）再内联，失败再走 B站直链 / 上传 URL / 降级帧模式。实测厂商上限约 20MB（GLM 网关请求体 ~32MB / Gemini 官方内联 20MB），不建议调太大"
       }
     }
   },
