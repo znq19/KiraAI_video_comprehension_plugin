@@ -27,8 +27,6 @@ from pathlib import Path
 from typing import Optional
 
 _PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
-if _PLUGIN_DIR not in sys.path:
-    sys.path.insert(0, _PLUGIN_DIR)
 
 from core.plugin import BasePlugin, logger, on, Priority, register
 from core.chat.message_utils import KiraMessageEvent, KiraMessageBatchEvent
@@ -38,22 +36,44 @@ from core.provider import LLMRequest
 from core.prompt_manager import Prompt
 from core.utils.path_utils import get_data_path
 
-from process_utils import stop_process
-from video_processor import (process_video, compress_video, clip_video, download_video,
-                             extract_audio, detect_speech_ranges, merge_ranges, slice_audio,
-                             slice_audio_precise,
-                             get_video_info_async, probe_audio, compress_audio, clip_audio,
-                             concat_audio, normalize_segments)
-from asr import (transcribe as asr_transcribe, build_timeline_doc, ASRError,
-                  normalize_segments_by_duration)
-from video_host import upload_to_any, UploadError, DEFAULT_HOSTS as DEFAULT_UPLOAD_HOSTS
-from llm_proxy import (ModelProfile, select_model, build_meta, build_audio_meta,
-                       analyze_frames, analyze_native, analyze_audio_native,
-                       analyze_chat, analyze_audio_chat, _is_official_gemini,
-                       AUDIO_MAX_MB, _as_dict)
-from bili_dl import (search_bili, get_bili_info, get_ai_summary, download_bili_video,
-                     extract_bvid, get_bilibili_subtitle, get_bili_direct_url,
-                     download_bili_audio)
+try:  # 包方式加载（框架 plugins.<dir>.main）：相对导入，不污染顶层模块名
+    from .process_utils import stop_process
+    from .video_processor import (process_video, compress_video, clip_video, download_video,
+                                  extract_audio, detect_speech_ranges, merge_ranges, slice_audio,
+                                  slice_audio_precise,
+                                  get_video_info_async, probe_audio, compress_audio, clip_audio,
+                                  concat_audio, normalize_segments)
+    from .asr import (transcribe as asr_transcribe, build_timeline_doc, ASRError,
+                      normalize_segments_by_duration)
+    from .video_host import upload_to_any, UploadError, DEFAULT_HOSTS as DEFAULT_UPLOAD_HOSTS
+    from .llm_proxy import (ModelProfile, select_model, build_meta, build_audio_meta,
+                            analyze_frames, analyze_native, analyze_audio_native,
+                            analyze_chat, analyze_audio_chat, _is_official_gemini,
+                            AUDIO_MAX_MB, _as_dict)
+    from .bili_dl import (search_bili, get_bili_info, get_ai_summary, download_bili_video,
+                          extract_bvid, get_bilibili_subtitle, get_bili_direct_url,
+                          download_bili_audio)
+    from .sent_ledger import SentLedger
+except ImportError:  # 独立运行 / 测试直接 import main 时回退顶层模块
+    if _PLUGIN_DIR not in sys.path:
+        sys.path.insert(0, _PLUGIN_DIR)
+    from process_utils import stop_process
+    from video_processor import (process_video, compress_video, clip_video, download_video,
+                                 extract_audio, detect_speech_ranges, merge_ranges, slice_audio,
+                                 slice_audio_precise,
+                                 get_video_info_async, probe_audio, compress_audio, clip_audio,
+                                 concat_audio, normalize_segments)
+    from asr import (transcribe as asr_transcribe, build_timeline_doc, ASRError,
+                     normalize_segments_by_duration)
+    from video_host import upload_to_any, UploadError, DEFAULT_HOSTS as DEFAULT_UPLOAD_HOSTS
+    from llm_proxy import (ModelProfile, select_model, build_meta, build_audio_meta,
+                           analyze_frames, analyze_native, analyze_audio_native,
+                           analyze_chat, analyze_audio_chat, _is_official_gemini,
+                           AUDIO_MAX_MB, _as_dict)
+    from bili_dl import (search_bili, get_bili_info, get_ai_summary, download_bili_video,
+                         extract_bvid, get_bilibili_subtitle, get_bili_direct_url,
+                         download_bili_audio)
+    from sent_ledger import SentLedger
 
 # B站「锦上添花」查询（标题 / 时长提示）的超时：慢网下不能拖住整个分析流程
 BILI_INFO_QUICK_TIMEOUT = 8.0
@@ -103,15 +123,61 @@ def _extract_static_ffmpeg_linux(blob: bytes, static_dir: str) -> bool:
     return got == {"ffmpeg", "ffprobe"}
 
 
+#: 文本收集上限：只用于找链接/匹配原消息，绝不能把 base64 媒体整段拼进来
+_MAX_VALUE_LEN = 4096
+_MAX_TOTAL_LEN = 65536
+_CHAIN_TEXT_KEYS = ("text", "data", "json", "raw", "url", "content", "summary",
+                    "qqdocurl", "prompt", "desc", "title", "caption")
+
+
+def _short_json(value, limit: int = _MAX_VALUE_LEN) -> str:
+    """把 dict/list 序列化为 JSON；含超长字符串（base64 等）或总长超限就放弃。"""
+    try:
+        if isinstance(value, dict):
+            if len(value) > 64:
+                return ""
+            items = value.items()
+        elif isinstance(value, (list, tuple)):
+            if len(value) > 64:
+                return ""
+            items = ((None, v) for v in value)
+        else:
+            return ""
+        for key, val in items:
+            if isinstance(key, str) and len(key) > 256:
+                return ""
+            if isinstance(val, str):
+                if len(val) > limit:
+                    return ""
+            elif isinstance(val, (dict, list, tuple)):
+                if not _short_json(val, limit):
+                    return ""
+        text = json.dumps(value, ensure_ascii=False)
+        return text if len(text) <= limit else ""
+    except Exception:
+        return ""
+
+
 def _collect_chain_text(chain) -> str:
-    """收集消息链里所有可能带链接的文本。
+    """收集消息链里所有可能带链接的文本（有长度上限，跳过 base64 大字段）。
 
     ⚠️ 不能只看 Text 元素：QQ 小程序卡片（app=com.tencent.miniapp_01）之类的
     元素不是 Text 类型，但它们的字段里带着 qqdocurl（B站短链）。
-    这里把每个元素的常见字符串字段（含 dict）都展开收集，只用于「找链接」，
-    不影响其它逻辑。
+    只取短字段，避免每条图片/贴纸消息都把整段 base64 拼进来再跑正则。
     """
     parts: list = []
+    total = 0
+
+    def _add(v) -> bool:
+        nonlocal total
+        if not isinstance(v, str) or not v:
+            return True
+        if len(v) > _MAX_VALUE_LEN:
+            return True
+        parts.append(v)
+        total += len(v) + 1
+        return total < _MAX_TOTAL_LEN
+
     try:
         items = list(chain or [])
     except Exception:
@@ -119,37 +185,55 @@ def _collect_chain_text(chain) -> str:
     for ele in items:
         try:
             if isinstance(ele, Text):
-                t = getattr(ele, "text", "") or ""
-                if t:
-                    parts.append(t)
+                if not _add(getattr(ele, "text", "") or ""):
+                    break
                 continue
-            # 非 Text 元素：展开它的属性（含 __dict__），只收字符串与 dict
-            attrs = {}
-            try:
-                attrs = dict(vars(ele))
-            except Exception:
-                attrs = {}
-            for key in ("text", "data", "json", "raw", "url", "content", "summary",
-                        "qqdocurl", "prompt", "desc", "title"):
+            for key in _CHAIN_TEXT_KEYS:
                 v = getattr(ele, key, None)
-                if v is not None and key not in attrs:
-                    attrs[key] = v
-            for v in attrs.values():
+                if v is None:
+                    continue
                 if isinstance(v, str):
-                    if v:
-                        parts.append(v)
-                elif isinstance(v, dict):
-                    try:
-                        parts.append(json.dumps(v, ensure_ascii=False))
-                    except Exception:
-                        pass
-                elif isinstance(v, (list, tuple)):
-                    for x in v:
-                        if isinstance(x, str) and x:
-                            parts.append(x)
+                    if not _add(v):
+                        return "\n".join(parts)
+                elif isinstance(v, (dict, list, tuple)):
+                    if not _add(_short_json(v)):
+                        return "\n".join(parts)
         except Exception:
             continue
     return "\n".join(parts)
+
+
+def _find_link_in_obj(obj, depth: int = 0):
+    """在 raw_message 结构里找 B站链接（只扫短字符串，避免整包 json.dumps）。"""
+    if depth > 4:
+        return "", ""
+    if isinstance(obj, str):
+        if len(obj) > _MAX_VALUE_LEN:
+            return "", ""
+        m = BILI_RE.search(obj)
+        if not m:
+            return "", ""
+        val = m.group(0)
+        mb = BVID_RE.search(val)
+        if mb:
+            return mb.group(0), ""
+        if "b23.tv/" in val:
+            return "", val if val.startswith("http") else "https://" + val
+        return "", ""
+    if isinstance(obj, dict):
+        for v in obj.values():
+            bvid, url = _find_link_in_obj(v, depth + 1)
+            if bvid or url:
+                return bvid, url
+        return "", ""
+    if isinstance(obj, (list, tuple)):
+        for v in obj:
+            bvid, url = _find_link_in_obj(v, depth + 1)
+            if bvid or url:
+                return bvid, url
+    return "", ""
+
+
 BVID_RE = re.compile(r"BV[0-9A-Za-z]{10}")
 
 # 时间段分析限制
@@ -265,13 +349,13 @@ class VideoTask:
 class VideoComprehensionPlugin(BasePlugin):
     def __init__(self, ctx, cfg: dict):
         super().__init__(ctx, cfg)
-        # 运行状态（热重载配置时保留）
+        # 运行状态（改配置会重建实例：框架 update_plugin_config → terminate + 新实例）
         self._pending: dict[str, dict] = {}
         self._sessions: dict[str, VideoSession] = {}
         self._sid_sessions: dict[str, list[str]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._cleanup: Optional[asyncio.Task] = None
-        self._auto_sent: dict[str, dict] = {}  # sid → {rid,state,bvid,title,file_path,match_keys,message_id,ts}
+        self._auto_sent: dict[str, list] = {}  # sid → [{rid,state,bvid,title,file_path,match_keys,message_id,ts,...}]
         self._recent_auto: dict[str, dict] = {}  # sid → {BV号: (发送时间, 标题)}，防重发窗口
         self._ffmpeg_ok = False
         self._ffmpeg_task: Optional[asyncio.Task] = None
@@ -296,7 +380,24 @@ class VideoComprehensionPlugin(BasePlugin):
         self._migrated_keys: set = set()
         self._bg_sem: Optional[asyncio.Semaphore] = None   # 缓存/转写用的后台闸
         self._bg_sem_limit = 0                             # 上面那个闸的上限（配置变了要重建）
+        self._ledger = None
+        self._ledger_save_task: Optional[asyncio.Task] = None
+        self._notice_fail_since: dict = {}
         self._load_cfg(cfg)
+
+    @staticmethod
+    def _safe_dir(raw, default: str) -> Path:
+        """缓存目录必须落在 data/ 内（防止绝对路径 / `..` 让清理删到别处）。"""
+        base = Path(get_data_path()).resolve()
+        try:
+            cand = Path(str(raw or default))
+            cand = (cand if cand.is_absolute() else base / cand).resolve()
+            if cand == base or base in cand.parents:
+                return cand
+        except Exception:
+            pass
+        logger.warning("[VC] 缓存目录越出 data/，已回落默认 %s: %s", default, raw)
+        return base / default
 
     def _load_cfg(self, cfg: dict):
         """读取/热重载配置（不影响会话与后台任务状态）"""
@@ -317,10 +418,10 @@ class VideoComprehensionPlugin(BasePlugin):
 
         # 双缓存
         cs = cfg.get("section_cache", {}) or {}
-        self.bili_cache_dir = str(Path(get_data_path()) / cs.get("bili_cache_dir", "files/video_cache").lstrip("/"))
+        self.bili_cache_dir = str(self._safe_dir(cs.get("bili_cache_dir", "files/video_cache"), "files/video_cache"))
         self.bili_max_cache = int(cs.get("bili_max_cache_files", 100))
         self.bili_cleanup = int(cs.get("bili_cleanup_count", 20))
-        self.other_cache_dir = str(Path(get_data_path()) / cs.get("other_cache_dir", "files/video_analysis_cache").lstrip("/"))
+        self.other_cache_dir = str(self._safe_dir(cs.get("other_cache_dir", "files/video_analysis_cache"), "files/video_analysis_cache"))
         self.other_max_cache = int(cs.get("other_max_cache_files", 200))
         self.other_cleanup = int(cs.get("other_cleanup_count", 30))
         self.cache_max_file_mb = int(cs.get("cache_max_file_mb", 20))
@@ -361,6 +462,7 @@ class VideoComprehensionPlugin(BasePlugin):
         self.bili_use_ai = bs.get("bili_use_ai_summary", False)
         self.bili_search_n = int(bs.get("bili_search_count", 5))
         self.bili_max_dl = int(bs.get("bili_max_download_sec", 1800))
+        self.auto_install_ffmpeg = bool(basic.get("auto_install_ffmpeg", True))
         self.auto_send_link = bs.get("auto_send_link", False)
         # 诊断用：只检测不发送（用于定位"收到链接就崩"是检测阶段还是发送阶段）
         self.auto_send_dry_run = bool(bs.get("auto_send_dry_run", False))
@@ -470,9 +572,9 @@ class VideoComprehensionPlugin(BasePlugin):
         self.analysis_budget_sec = max(1, int(ac.get("analysis_budget_sec", 200) or 200))
         self.pipeline_hard_timeout_sec = max(0, int(ac.get("pipeline_hard_timeout_sec", 0) or 0))
         try:
-            self.notice_coalesce_sec = max(0.0, float(ac.get("notice_coalesce_sec", 2.0) or 0))
+            self.notice_coalesce_sec = max(0.0, float(ac.get("notice_coalesce_sec", 0.0) or 0))
         except (TypeError, ValueError):
-            self.notice_coalesce_sec = 2.0
+            self.notice_coalesce_sec = 0.0
         self.task_keep_minutes = max(1, int(ac.get("task_keep_minutes", 30) or 30))
 
     # ── 配置自动迁移（只做一次，原子安全） ──
@@ -481,6 +583,7 @@ class VideoComprehensionPlugin(BasePlugin):
     _CONFIG_MIGRATIONS = (
         ("bili_max_download_sec_600_to_1800", "section_bili", "bili_max_download_sec", 600, 1800),
         ("audio_concurrency_5_to_10", "section_audio", "audio_concurrency", 5, 10),
+        ("notice_coalesce_sec_2_to_0", "section_async", "notice_coalesce_sec", 2.0, 0.0),
     )
 
     def _migration_marker_path(self) -> str:
@@ -526,10 +629,10 @@ class VideoComprehensionPlugin(BasePlugin):
             if not isinstance(sec, dict) or key not in sec:
                 continue                       # 用户配置里没这一项 → 无需迁移
             try:
-                cur = int(sec.get(key))
+                cur = float(sec.get(key))
             except (TypeError, ValueError):
                 continue
-            if cur == old_default:
+            if cur == float(old_default):
                 pending.append((name, section, key, old_default, new_default))
 
         if not pending:
@@ -553,7 +656,7 @@ class VideoComprehensionPlugin(BasePlugin):
 
         # 5) 原子写回插件配置（保留其它字段；失败只告警，不影响插件加载）
         try:
-            self._persist_plugin_cfg(cfg)
+            self._persist_plugin_cfg(cfg, [(sec, key) for _n, sec, key, _o, _new in pending])
             logger.info("[VC] 配置迁移完成（仅迁移未修改过的项）：%s；已标记，不会重复迁移",
                         "，".join(applied))
         except Exception as e:
@@ -572,11 +675,11 @@ class VideoComprehensionPlugin(BasePlugin):
             os.fsync(f.fileno())
         os.replace(tmp, path)
 
-    def _persist_plugin_cfg(self, cfg: dict) -> None:
+    def _persist_plugin_cfg(self, cfg: dict, only_keys=None) -> None:
         """把插件配置写回 data/config/plugins/{plugin_id}.json（原子）。
 
-        ⚠️ 只改内容、不改结构：先读盘上现有内容并合并（以盘上为准做基底，
-        用我们的改动覆盖），这样即使是并行更新也不会丢掉别人的字段。
+        只写 `only_keys` 指定的键（迁移只改这些），以盘上内容为基底合并：
+        用户手改的其它字段、以及迁移期间并行更新都不会被覆盖。
         """
         path = self._plugin_cfg_path()
         if not path:
@@ -593,12 +696,65 @@ class VideoComprehensionPlugin(BasePlugin):
             return
 
         merged = dict(on_disk)
-        for section, values in cfg.items():
-            if isinstance(values, dict) and isinstance(merged.get(section), dict):
-                merged[section] = {**merged[section], **values}
-            else:
-                merged[section] = values
+        if only_keys:
+            for section, key in only_keys:
+                sec_cfg = cfg.get(section) if isinstance(cfg.get(section), dict) else {}
+                if key not in sec_cfg:
+                    continue
+                if isinstance(merged.get(section), dict):
+                    merged[section] = {**merged[section], key: sec_cfg[key]}
+                else:
+                    merged[section] = {key: sec_cfg[key]}
+        else:
+            for section, values in cfg.items():
+                if isinstance(values, dict) and isinstance(merged.get(section), dict):
+                    merged[section] = {**merged[section], **values}
+                else:
+                    merged[section] = values
         self._atomic_write_json(path, merged)
+
+    def _plugin_data_dir(self):
+        try:
+            d = self.ctx.get_plugin_data_dir()
+            if d:
+                return Path(d)
+        except Exception:
+            pass
+        try:
+            return Path(get_data_path()) / "plugin_data" / "video-comprehension"
+        except Exception:
+            return None
+
+    def _record_sent(self, sid, mid, **fields):
+        """记录已发送视频（用户引用时给主 LLM 补说明）。"""
+        led = self._ledger
+        if led is None:
+            return
+        try:
+            led.record(sid, mid, **fields)
+            self._schedule_ledger_save()
+        except Exception:
+            logger.exception("[VC] 记录已发送台账失败（忽略）")
+
+    def _schedule_ledger_save(self):
+        task = self._ledger_save_task
+        if task is not None and not task.done():
+            return
+        try:
+            self._ledger_save_task = asyncio.create_task(self._save_ledger_later())
+        except Exception:
+            pass
+
+    async def _save_ledger_later(self):
+        try:
+            await asyncio.sleep(2.0)
+            led = self._ledger
+            if led is not None:
+                await asyncio.to_thread(led.save_sync)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.warning("[VC] 台账后台写盘失败（忽略）")
 
     def _plugin_cfg_path(self) -> str:
         """定位框架的插件配置文件 data/config/plugins/{plugin_id}.json"""
@@ -620,6 +776,31 @@ class VideoComprehensionPlugin(BasePlugin):
         return str(base / f"{pid}.json")
 
 
+    @staticmethod
+    def _append_path(directory: str) -> None:
+        """PATH 追加（不前置）：不遮蔽系统已有命令。"""
+        cur = os.environ.get("PATH", "")
+        parts = cur.split(os.pathsep) if cur else []
+        if directory not in parts:
+            os.environ["PATH"] = (cur + os.pathsep + directory) if cur else directory
+
+    @staticmethod
+    async def _ffmpeg_binaries_work(ffmpeg_bin: str, ffprobe_bin: str) -> bool:
+        """下载/解压出的静态二进制必须能执行（-version），否则视为失败。"""
+        for binary in (ffmpeg_bin, ffprobe_bin):
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    binary, "-version",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                rc = await asyncio.wait_for(proc.wait(), timeout=10)
+                if rc != 0:
+                    return False
+            except Exception:
+                return False
+        return True
+
     async def _ensure_ffmpeg_async(self):
         """后台异步确保 ffmpeg 可用
 
@@ -639,6 +820,9 @@ class VideoComprehensionPlugin(BasePlugin):
             return True
         if ffmpeg_path and not ffprobe_path:
             logger.warning("[VC] ffmpeg 存在但 ffprobe 缺失，将继续安装/补齐")
+        if not self.auto_install_ffmpeg:
+            logger.warning("[VC] ❌ ffmpeg 不可用，且已关闭自动安装（设置 → 允许自动安装 ffmpeg）")
+            return False
 
         import platform as _pf
         system = _pf.system().lower()
@@ -680,10 +864,12 @@ class VideoComprehensionPlugin(BasePlugin):
 
         # 之前是否已完整下载（只有两个都在才可复用）
         if os.path.isfile(static_bin) and os.path.isfile(static_probe):
-            os.environ["PATH"] = static_dir + os.pathsep + os.environ.get("PATH", "")
-            self._ffmpeg_ok = True
-            logger.info("[VC] ✅ 使用已下载的静态 ffmpeg+ffprobe: %s", static_bin)
-            return True
+            if await self._ffmpeg_binaries_work(static_bin, static_probe):
+                self._append_path(static_dir)
+                self._ffmpeg_ok = True
+                logger.info("[VC] ✅ 使用已下载的静态 ffmpeg+ffprobe: %s", static_bin)
+                return True
+            logger.warning("[VC] 已下载的静态 ffmpeg 无法运行，重新下载")
 
         logger.info("[VC] ⬇️ 下载静态 ffmpeg → %s ...", static_bin)
         try:
@@ -700,8 +886,8 @@ class VideoComprehensionPlugin(BasePlugin):
                         got = await asyncio.to_thread(
                             _extract_static_ffmpeg_windows, resp.content, static_dir
                         )
-                        if got:
-                            os.environ["PATH"] = static_dir + os.pathsep + os.environ.get("PATH", "")
+                        if got and await self._ffmpeg_binaries_work(static_bin, static_probe):
+                            self._append_path(static_dir)
                             self._ffmpeg_ok = True
                             logger.info("[VC] ✅ Windows 静态 ffmpeg+ffprobe 下载完成")
                             return True
@@ -715,8 +901,8 @@ class VideoComprehensionPlugin(BasePlugin):
                         got = await asyncio.to_thread(
                             _extract_static_ffmpeg_linux, resp.content, static_dir
                         )
-                        if got:
-                            os.environ["PATH"] = static_dir + os.pathsep + os.environ.get("PATH", "")
+                        if got and await self._ffmpeg_binaries_work(static_bin, static_probe):
+                            self._append_path(static_dir)
                             self._ffmpeg_ok = True
                             logger.info("[VC] ✅ Linux 静态 ffmpeg+ffprobe 下载完成")
                             return True
@@ -728,6 +914,9 @@ class VideoComprehensionPlugin(BasePlugin):
 
     async def initialize(self):
         if not self.enabled: return
+        self._notice_fail_since = {}
+        self._ledger = SentLedger(self._plugin_data_dir(), logger=logger)
+        self._ledger_save_task = None
         # 后台异步安装 ffmpeg（首条日志提示用户）
         logger.info("[VC] 🔍 检查 ffmpeg...（若缺失将后台自动安装，视频压缩/抽帧需要它）")
         self._ffmpeg_task = self._spawn(self._ensure_ffmpeg_async(), name="vc_ffmpeg_setup")
@@ -757,6 +946,12 @@ class VideoComprehensionPlugin(BasePlugin):
             try:
                 await self._cleanup
             except asyncio.CancelledError:
+                pass
+        # 退出前 best-effort 把已完成但还在合并窗口里的结果发出去（重载瞬间不丢）
+        for sid in list(self._notice_buffer or {}):
+            try:
+                await asyncio.wait_for(self._flush_notices(sid), timeout=2.0)
+            except Exception:
                 pass
         # 先取消所有来源，再统一等待收尾，最后清表；不能只 clear 让任务裸跑。
         if self._ffmpeg_task and not self._ffmpeg_task.done():
@@ -788,6 +983,7 @@ class VideoComprehensionPlugin(BasePlugin):
         self._ffmpeg_task = None
         self._notice_buffer.clear()
         self._notice_retries.clear()
+        self._notice_fail_since.clear()
         self._flushing.clear()
         self._pending.clear()
         self._sessions.clear()
@@ -806,6 +1002,16 @@ class VideoComprehensionPlugin(BasePlugin):
         self._global_running = 0
         self._bg_sem = None
         self._bg_sem_limit = 0
+        save_task = self._ledger_save_task
+        if save_task is not None and not save_task.done():
+            save_task.cancel()
+        self._ledger_save_task = None
+        led = self._ledger
+        if led is not None:
+            try:
+                await asyncio.to_thread(led.save_sync)
+            except Exception:
+                pass
 
     # ── 缓存清理（通用） ──
 
@@ -961,8 +1167,14 @@ class VideoComprehensionPlugin(BasePlugin):
                     if kept:
                         fresh_audio[sid] = kept
                 self._cached_audios = fresh_audio
-                for sid, sent in list(self._auto_sent.items()):
-                    if now - float(sent.get("ts") or 0) > 300:
+                for sid, recs in list(self._auto_sent.items()):
+                    if isinstance(recs, dict):
+                        recs = [recs]
+                    kept = [r for r in recs
+                            if isinstance(r, dict) and now - float(r.get("ts") or 0) <= 300]
+                    if kept:
+                        self._auto_sent[sid] = kept
+                    else:
                         self._auto_sent.pop(sid, None)
                 for sid, recs in list(self._recent_auto.items()):
                     kept = {bv: v for bv, v in recs.items() if now - float(v[0]) < 600}
@@ -1086,7 +1298,7 @@ class VideoComprehensionPlugin(BasePlugin):
     def _mark_recent_failed(self, sid: str, bvid: str, rec: dict | None):
         """发送失败 → 放开防重发窗口，允许模型/用户重试。"""
         now = time.time()
-        recs = self._recent_auto.get(sid) or {}
+        recs = self._recent_auto.setdefault(sid, {})
         for _k in [bvid] + list((rec or {}).get("match_keys") or []):
             _ku = str(_k).upper()
             if _ku and not _ku.startswith("HTTP") and _ku in recs:
@@ -1140,7 +1352,8 @@ class VideoComprehensionPlugin(BasePlugin):
                 continue
             if old.grids_base64:
                 old.grids_base64 = []
-                old.analysis_mode = (old.analysis_mode or "") + "(已降级:拼图已回收)"
+                if "已降级" not in (old.analysis_mode or ""):
+                    old.analysis_mode = (old.analysis_mode or "") + "(已降级:拼图已回收)"
                 logger.info("[VC] 会话 %s 超出保留上限，已回收拼图（分析文本仍可用于追问）",
                             old_id)
             else:
@@ -1248,7 +1461,16 @@ class VideoComprehensionPlugin(BasePlugin):
         """创建后台任务并持有强引用（否则可能被 GC 提前回收）。"""
         t = asyncio.create_task(coro, name=name or "vc_bg")
         self._background_tasks.add(t)
-        t.add_done_callback(self._background_tasks.discard)
+
+        def _done(task, _name=name or "vc_bg"):
+            self._background_tasks.discard(task)
+            if task.cancelled():
+                return
+            exc = task.exception()
+            if exc is not None:
+                logger.warning("[VC] 后台任务异常(%s): %s", _name, exc)
+
+        t.add_done_callback(_done)
         return t
 
     def _running_count(self, sid: str) -> int:
@@ -1467,18 +1689,28 @@ class VideoComprehensionPlugin(BasePlugin):
         nt.add_done_callback(self._notice_tasks.discard)
 
     def _schedule_notice_retry(self, sid: str):
-        """发布失败后保留结果并退避重试；持续失败只告警，不高速刷接口。"""
+        """发布失败后保留结果并退避重试。
+
+        前 5 次：5/10/20/40/60s 快速退避；之后进入 60s 低频重试，最多 30 分钟
+        （适配器重连/热重载恢复后，已完成结果最迟 60s 内送达，不永久滞留）。
+        """
+        now = time.time()
+        since = self._notice_fail_since.setdefault(sid, now)
         count = self._notice_retries.get(sid, 0) + 1
+        if count > 5 and now - since >= 1800:
+            # 上一轮失败周期已超过 30 分钟：为新到的结果重新开始一轮快速重试
+            logger.warning("[VC] 通告失败周期超过 30 分钟 → %s；为新结果重置重试计数", sid)
+            count = 1
+            self._notice_fail_since[sid] = now
         self._notice_retries[sid] = count
         if count > 5:
-            logger.error("[VC] 通告连续 %d 次发布失败 → %s；结果仍保留在缓冲，等待后续触发",
-                         count - 1, sid)
-            return
+            delay = 60.0
+        else:
+            delay = min(60.0, 5.0 * (2 ** (count - 1)))
         name = f"vc_notice_retry_{sid}"
         for t in list(self._notice_tasks):
             if not t.done() and t.get_name() == name:
                 return
-        delay = min(60, 5 * (2 ** (count - 1)))
         nt = self._spawn(self._notice_flush_later(sid, delay), name=name)
         self._notice_tasks.add(nt)
         nt.add_done_callback(self._notice_tasks.discard)
@@ -1508,6 +1740,7 @@ class VideoComprehensionPlugin(BasePlugin):
                     await self.ctx.publish_notice(sid, MessageChain([Text(text)]),
                                                   is_mentioned=True)
                     self._notice_retries.pop(sid, None)
+                    self._notice_fail_since.pop(sid, None)
                     logger.info("[VC] 已回灌分析完成通告（%d 条任务）→ %s", len(tasks), sid)
                 except Exception:
                     # 新到的任务排在后面，当前这批必须留在最前面，避免乱序。
@@ -1704,8 +1937,10 @@ class VideoComprehensionPlugin(BasePlugin):
         # QQ 走专用发送路径；其它平台只要适配器声明支持 video 就同样开放
         if not self._is_qq(event) and not self._event_can_video(event):
             return
-        # 防御：bot 自己发的消息（有些实现会上报）绝不能触发自动发送，
-        # 否则就会"自己刚发完又一个视频，钩子检测到链接再发一遍" → 重复刷屏
+        # 插件自己的 publish_notice（is_notice=True）不触发自动发送（避免自循环）
+        if getattr(getattr(event, "message", None), "is_notice", False):
+            return
+        # 防御：bot 自己发的消息（有些实现会上报）绝不能触发自动发送
         if self._is_self_message(event):
             return
         sid = event.session.sid or ""
@@ -1713,12 +1948,6 @@ class VideoComprehensionPlugin(BasePlugin):
             return
 
         bvid = ""
-
-        # 收集整条消息链里所有可能带链接的文本。
-        # ⚠️ 不能只看 Text 元素：QQ 小程序卡片（com.tencent.miniapp_01）等
-        #    元素不是 Text 类型，但它们的字段里带着 qqdocurl（B站短链）。
-        # ⚠️ 这两条在"每条消息"都会走到，所以**只在开诊断开关时才打**，
-        #    否则就是刷屏（和之前那个"未发现链接"的日志同一个坑）。
         _diag = self.auto_send_dry_run
         if _diag:
             logger.info("[VCDIAG] 1/6 hook 进入 sid=%s", sid)
@@ -1726,35 +1955,24 @@ class VideoComprehensionPlugin(BasePlugin):
         if _diag:
             logger.info("[VCDIAG] 2/6 文本收集完成 len=%d", len(text))
 
-        # ⚠️ 只认「**明确的 B站链接**」，**不再把裸 BV 号当触发条件**。
-        #    原因：裸的 BV+10位字母数字在日常聊天里出现概率不低（很容易误触发），
-        #    而且如果是假号，会先走 B站接口、拿回 code=-400 再报错 —— 用户明确
-        #    要求不要这样自动发。要发裸 BV 号请让 bot 主动调 send_video。
-        m = re.search(r'https?://(?:www\.|m\.)?bilibili\.com/video/(BV[0-9A-Za-z]{10})',
-                      text, re.I)
-        if m:
-            bvid = m.group(1)
-            if bvid[:2].lower() == "bv":      # 链接里的 bv 前缀可能小写
-                bvid = "BV" + bvid[2:]
+        # 只认「明确的 B站链接」；先做廉价预筛，避免在 base64/长文本上白跑正则
+        if "bilibili" in text or "b23.tv" in text:
+            m = re.search(r'https?://(?:www\.|m\.)?bilibili\.com/video/(BV[0-9A-Za-z]{10})',
+                          text, re.I)
+            if m:
+                bvid = m.group(1)
+                if bvid[:2].lower() == "bv":
+                    bvid = "BV" + bvid[2:]
 
-        # b23 短链（也必须是带协议的完整短链）
-        # ⚠️ 这里**绝不能 await 联网解析**：本 hook 在 ReceiveStage 里被顺序 await，
-        #    一联网整条消息管线（含其他插件的 im_message / 默认聊天缓冲）都会被卡住，
-        #    B站不可达时最坏要等 2×dl_timeout。短链 id 本身就能当上下文匹配键，
-        #    BV 号交给后台任务解析（见 _auto_send_do）。
         short_url = ""
-        if not bvid:
+        if not bvid and "b23.tv" in text:
             m2 = re.search(r'https?://b23\.tv/([0-9A-Za-z]+)', text)
             if m2:
                 short_url = m2.group(0)
 
-        # 兜底：如果链文本里没有，再从 raw_message 里找一次（有些适配器
-        # 把卡片原文放在别处）。
-        # ⚠️ 只在「链里有非 Text 元素（卡片/小程序等）」时才扫：
-        #    否则每条纯文字消息都要白做一次 json.dumps（群里 99% 是纯文字）。
+        # 兜底：链里有非 Text 元素（卡片/小程序等）时才扫 raw_message（只查短字符串）
         if not bvid and not short_url:
             try:
-                import json as _json
                 chain_items = list(getattr(event.message, "chain", None) or [])
                 if any(not isinstance(ele, Text) for ele in chain_items):
                     raw = getattr(event, "raw_message", None)
@@ -1762,28 +1980,15 @@ class VideoComprehensionPlugin(BasePlugin):
                         raw = getattr(event.message, "raw_message", None)
                     if raw is None and hasattr(event, "message") and hasattr(event.message, "source_message"):
                         raw = getattr(event.message, "source_message", None)
-                    if isinstance(raw, dict):
-                        raw = _json.dumps(raw, ensure_ascii=False)
-                    if isinstance(raw, str) and raw:
-                        m3 = re.search(r'https?://b23\.tv/([0-9A-Za-z]+)', raw)
-                        if m3:
-                            short_url = m3.group(0)
-                        else:
-                            m4 = re.search(r'https?://(?:www\.|m\.)?bilibili\.com/video/(BV[0-9A-Za-z]{10})', raw, re.I)
-                            if m4:
-                                bvid = m4.group(1)
+                    if raw is not None:
+                        b2, u2 = _find_link_in_obj(raw)
+                        bvid = b2 or ""
+                        short_url = u2 or ""
             except Exception:
                 pass
 
         if not bvid and not short_url:
-            # 没有明确的B站链接是**常态**（群里绝大多数消息都没链接），静默跳过。
-            # 注意：这里千万不要打日志 —— 每条消息都会走到这，会疯狂刷屏，
-            # 而且"没触发"不代表检测有问题。真正需要关注的是「看到链接但解析失败」
-            # （上面 b23 那两条）和下方"检测到B站视频"。
             return
-        # 记录"用来在上下文里定位这条消息"的匹配键。
-        # ⚠️ 不能只用 bvid：消息里写的可能是 b23 短链（V5Xhy88 这种），
-        #    或藏在 QQ 小程序卡片的 qqdocurl 里，用 BV 号是匹配不上的。
         match_keys = []
         if bvid:
             match_keys.append(bvid)
@@ -1799,30 +2004,25 @@ class VideoComprehensionPlugin(BasePlugin):
         if self.auto_send_dry_run:
             logger.info("[VCDIAG] dry_run=开 → 只检测不发送，到此为止")
             return
-        # N4：后台发送（最长 180 秒）期间，用户若刚好 @bot 问这个视频，
-        #     _pending 里没有条目 → bot 会答「当前无视频」。这里**先占位**，
-        #     发送完成（成功走 _auto_sent 标注、失败则清掉）再交接。
-        #
-        # ⚠️ 标注记录必须在这里（发送之前）就写好：
-        #    LLM 请求最早在 debounce(1.5s) 后就会发生，而下载通常要十几秒。
-        #    如果等到发送成功才写 _auto_sent，这一轮永远赶不上（旧版就是这样），
-        #    后续轮次的 batch 里又没有这条链接消息 → 标注永远不生效。
-        #    现在先记 state="pending"，本轮一定能把「已被插件接管」写进上下文。
+        # 标注记录必须在发送之前就写好：LLM 请求最早在 debounce 后发生，
+        # 下载通常要十几秒，等发送完成再写就赶不上当轮。
         rid = uuid.uuid4().hex
-        self._auto_sent[sid] = {
-            "rid": rid,
-            "state": "pending",
-            "bvid": bvid,
-            "title": "",
-            "file_path": "",
-            "match_keys": match_keys,
-            "message_id": mid,
-            "ts": time.time(),
-        }
-        if sid not in self._pending:
-            self._pending[sid] = {"url": f"https://www.bilibili.com/video/{bvid}" if bvid else short_url,
-                                  "source": "auto_send", "ts": time.time(),
-                                  "bvid": bvid, "rid": rid}
+        recs = self._auto_sent.setdefault(sid, [])
+        if isinstance(recs, dict):
+            recs = [recs]
+            self._auto_sent[sid] = recs
+        recs.append({
+            "rid": rid, "state": "pending", "bvid": bvid, "title": "", "file_path": "",
+            "match_keys": match_keys, "message_id": mid, "ts": time.time(),
+            "injected": False, "attempted": False, "trigger": "link",
+            "source": short_url or bvid,
+        })
+        if len(recs) > 8:            # 每会话只留最近 8 条，防止无界
+            del recs[: len(recs) - 8]
+        # 占位：发送期间刚好被 @ 问这个视频也能找到来源；两条链接时保留最新
+        self._pending[sid] = {"url": f"https://www.bilibili.com/video/{bvid}" if bvid else short_url,
+                              "source": "auto_send", "ts": time.time(),
+                              "bvid": bvid, "rid": rid}
         # 防重发窗口从「检测到」就开始：下载期间模型若调 send_video 会被拦下。
         _now = time.time()
         _recs = self._recent_auto.setdefault(sid, {})
@@ -1847,8 +2047,13 @@ class VideoComprehensionPlugin(BasePlugin):
         一定能看到），这里只负责把状态推进到 sent / failed，并记录防重发窗口。
         """
         def _rec() -> dict:
-            r = self._auto_sent.get(sid) or {}
-            return r if r.get("rid") == rid else {}
+            recs = self._auto_sent.get(sid) or []
+            if isinstance(recs, dict):
+                recs = [recs]
+            for r in recs:
+                if isinstance(r, dict) and r.get("rid") == rid:
+                    return r
+            return {}
 
         try:
             if not bvid and short_url:
@@ -1862,12 +2067,10 @@ class VideoComprehensionPlugin(BasePlugin):
                 if rec:
                     rec.update(state="failed", reason="短链解析失败", ts=time.time())
                 self._mark_recent_failed(sid, bvid, {"match_keys": match_keys or (rec or {}).get("match_keys") or []})
-                # 检测时先占的 _pending 必须撤掉，否则 bot 会以为有视频可分析
                 pend = self._pending.get(sid) or {}
                 if pend.get("rid") == rid:
                     self._pending.pop(sid, None)
                 return
-            # BV 号解析出来之后补进匹配键，并把 _pending 的占位补全
             rec = _rec()
             if rec:
                 rec["bvid"] = bvid
@@ -1875,12 +2078,12 @@ class VideoComprehensionPlugin(BasePlugin):
                 if bvid not in keys:
                     keys.append(bvid)
                 rec["match_keys"] = keys
+                rec["source"] = short_url or bvid
             pend = self._pending.get(sid) or {}
             if pend.get("rid") == rid:
                 pend["bvid"] = bvid
                 pend["url"] = f"https://www.bilibili.com/video/{bvid}"
             # 预取标题：让 1.5s 时的标注尽量带上《标题》；限时 8s，失败不影响发送。
-            # 后面 _send_video_by_bvid 直接复用这份 info，不会重复请求。
             info = None
             try:
                 info = await get_bili_info(bvid, self.bili_cookie,
@@ -1892,11 +2095,11 @@ class VideoComprehensionPlugin(BasePlugin):
                 info = None
             logger.info("[VCDIAG] 5/6 后台任务开始 bvid=%s sid=%s", bvid, sid)
             reply = await self._send_video_by_bvid(None, bvid, sid=sid,
-                                                   adapter_name=adapter_name, info=info)
+                                                   adapter_name=adapter_name, info=info,
+                                                   trigger="link", source=short_url or bvid)
             logger.info("[VCDIAG] 6/6 发送函数返回: %s", str(reply)[:80])
             rec = _rec()
             if reply and reply.startswith("✅"):
-                # 成功 → 记录 sent 状态（不 discard，消息继续自然流转）
                 title = bvid
                 for line in reply.split("\n"):
                     if "已发送：" in line:
@@ -1905,7 +2108,6 @@ class VideoComprehensionPlugin(BasePlugin):
                     rec.update(state="sent", bvid=bvid, title=title,
                                file_path=reply.split("本地路径:")[-1].strip() if "本地路径:" in reply else "",
                                ts=time.time())
-                # 防重发窗口：LLM 若无视上下文标注又调 send_video，直接拦下
                 _now = time.time()
                 _recs = self._recent_auto.setdefault(sid, {})
                 _all_keys = [bvid] + list(match_keys or []) + list((rec or {}).get("match_keys") or [])
@@ -1914,18 +2116,14 @@ class VideoComprehensionPlugin(BasePlugin):
                     if _ku and not _ku.startswith("HTTP"):
                         _recs[_ku] = (_now, title, "sent")
             elif reply:
-                # 失败 → **只记日志，不发到会话里**（自动钩子是后台行为，
-                # 报错刷屏会打扰群聊；要看就去 cmd / 日志里看）
                 logger.warning("[VC] auto_send 未成功: %s", reply)
                 if rec:
                     rec.update(state="failed", reason=str(reply)[:120], ts=time.time())
                 self._mark_recent_failed(sid, bvid, {"match_keys": match_keys or (rec or {}).get("match_keys") or []})
-                # N4：占位的 _pending 要撤掉，避免 bot 以为有视频可分析
                 pend = self._pending.get(sid) or {}
                 if pend.get("rid") == rid:
                     self._pending.pop(sid, None)
         except Exception as e:
-            # 同上：异常也只落日志，不往会话里发消息
             logger.warning("[VC] auto_send 异常: %s", e)
             rec = _rec()
             if rec:
@@ -2006,71 +2204,209 @@ class VideoComprehensionPlugin(BasePlugin):
 
     @staticmethod
     def _auto_sent_note(sent: dict) -> str:
-        """生成标注文案。
-
-        用户要求：文案只陈述事实「已由插件自动下载并发送」，不要「正在/请勿重复」
-        这类指令 —— 现代模型的判断力足够，多余的祈使句反而限制它。
-        失败时单独说明原因，便于模型决定要不要补发。
-        """
+        """生成标注文案（只陈述事实，不写祈使句；pending 不宣称已发送）。"""
         bvid = str(sent.get("bvid") or "")
         title = str(sent.get("title") or "")
         label = f"《{title}》" if title else ""
         bv = f"（{bvid}）" if bvid else ""
-        if (sent.get("state") or "") == "failed":
+        state = str(sent.get("state") or "")
+        if state == "failed":
             return (f"\n[系统提示：该B站视频{label}{bv}自动发送失败"
                     f"（{sent.get('reason') or '未知原因'}）]")
+        if state == "pending":
+            return f"\n[系统提示：该B站视频{label}{bv}已由插件接管，将自动下载并发送]"
         return f"\n[系统提示：该B站视频{label}{bv}已由插件自动下载并发送]"
 
-    @on.llm_request(priority=Priority.LOW)
+    @staticmethod
+    def _message_prompt_pairs(event, req):
+        pairs = []
+        prompts = getattr(req, "user_prompt", None) or []
+        prompt_idx = 0
+        for msg in getattr(event, "messages", None) or []:
+            while prompt_idx < len(prompts) and not (
+                    getattr(prompts[prompt_idx], "name", None) == "message"
+                    and getattr(prompts[prompt_idx], "source", None) == "system"):
+                prompt_idx += 1
+            if prompt_idx >= len(prompts):
+                break
+            pairs.append((msg, prompts[prompt_idx]))
+            prompt_idx += 1
+        return pairs
+
+    @on.llm_request(priority=Priority.LOW - 5)
     async def _inject_auto_sent_note(self, event: KiraMessageBatchEvent, req: LLMRequest, *_):
         if not self.enabled: return
         sid = getattr(event.session, "sid", None)
         if not sid: return
-        # ⚠️ 这里**不能**先 pop：万一这一轮没匹配到（比如消息还没进批次），
-        #    记录就被永久丢掉了。匹配成功后再删；超时（5 分钟）才丢弃。
-        sent = self._auto_sent.get(sid)
-        if not sent: return
-        if time.time() - float(sent.get("ts") or 0) > 300:
+        recs = self._auto_sent.get(sid)
+        if not recs: return
+        if isinstance(recs, dict):
+            recs = [recs]
+            self._auto_sent[sid] = recs
+        now = time.time()
+        recs = [r for r in recs
+                if isinstance(r, dict) and now - float(r.get("ts") or 0) <= 300]
+        if not recs:
             self._auto_sent.pop(sid, None)
             return
-        note = self._auto_sent_note(sent)
-        if not note:
+        self._auto_sent[sid] = recs
+        pairs = self._message_prompt_pairs(event, req)
+        if not pairs:
             return
-        bvid = str(sent.get("bvid") or "")
-        # 匹配键：bvid + b23 短链 id（消息里写的可能是短链或藏在卡片里）
-        keys = [k for k in (sent.get("match_keys") or []) if k]
-        if bvid and bvid not in keys:
-            keys.append(bvid)
-        want_mid = str(sent.get("message_id") or "")
-        # 按顺序遍历 messages ↔ user_prompt，定位原始消息追加 note
-        prompt_idx = 0
-        for msg in event.messages:
-            while prompt_idx < len(req.user_prompt) and not (
-                    req.user_prompt[prompt_idx].name == "message"
-                    and req.user_prompt[prompt_idx].source == "system"
-            ):
-                prompt_idx += 1
-            if prompt_idx >= len(req.user_prompt):
-                break
-            p = req.user_prompt[prompt_idx]
-            prompt_idx += 1
-            # ① 消息 ID 精确匹配（最可靠）
-            hit = bool(want_mid) and want_mid == self._msg_id(msg)
-            # ② 回退：扫描整条消息链的文本（**不只 Text 元素**，
-            #    这样 QQ 小程序卡片里的 qqdocurl 也能被扫到）
+        consumed = set()
+        for rec in recs:
+            note = self._auto_sent_note(rec)
+            if not note:
+                continue
+            keys = [k for k in (rec.get("match_keys") or []) if k]
+            bvid = str(rec.get("bvid") or "")
+            if bvid and bvid not in keys:
+                keys.append(bvid)
+            want_mid = str(rec.get("message_id") or "")
+            cross_turn = bool(rec.get("attempted"))
+            hit = False
+            for msg, p in pairs:
+                if not isinstance(getattr(p, "content", None), str):
+                    continue
+                if want_mid and want_mid == self._msg_id(msg):
+                    hit = True
+                elif not cross_turn:
+                    # 优先用框架已渲染好的 message_str（不含 base64），没有再回落截断收集
+                    msg_text = getattr(msg, "message_str", None) or ""
+                    if not msg_text:
+                        msg_text = _collect_chain_text(getattr(msg, "chain", None))
+                    hit = any(k in msg_text for k in keys)
+                if hit:
+                    if note not in p.content:
+                        p.content = (p.content or "") + note
+                    logger.info("[VC] 已在上下文里标注「自动发送视频」: %s",
+                                bvid or (keys[0] if keys else "?"))
+                    if (rec.get("state") or "") != "pending":
+                        consumed.add(rec.get("rid"))
+                    else:
+                        rec["injected"] = True
+                    rec["attempted"] = True   # 同轮机会已用，跨轮只按 message_id
+                    break
             if not hit:
-                msg_text = _collect_chain_text(getattr(msg, "chain", None))
-                hit = any(k in msg_text for k in keys)
-            if hit:
-                p.content = (p.content or "") + note
-                self._auto_sent.pop(sid, None)   # 标注成功 → 消费掉（不依赖下一轮）
-                logger.info("[VC] 已在上下文里标注「已由插件自动下载并发送」: %s",
-                            bvid or (keys[0] if keys else "?"))
-                return
+                # 本轮没匹配到不丢记录（跨轮只按 message_id 精确匹配，TTL 兜底）
+                rec["attempted"] = True
+        if consumed:
+            kept = [r for r in recs
+                    if not (r.get("rid") in consumed and (r.get("state") or "") != "pending")]
+            if kept:
+                self._auto_sent[sid] = kept
+            else:
+                self._auto_sent.pop(sid, None)
 
-        # 原始消息不在本轮 batch（例如它被 discard 了）：**什么都不加**。
-        # 绝不把「某条链接发没发」塞进无关的后续对话；记录直接丢弃。
-        self._auto_sent.pop(sid, None)
+    # ── 入口 E：用户引用已发送视频时的说明（在当轮消息末尾补，不唤醒新回合） ──
+    @staticmethod
+    def _quoted_kind_ok(ent: dict, reply) -> bool:
+        rc = getattr(reply, "chain", None)
+        if not rc:
+            return True
+        kinds = set()
+        try:
+            for ele in rc:
+                name = type(ele).__name__
+                if name == "Video":
+                    kinds.add("video")
+                elif name == "Record":
+                    kinds.add("voice")
+        except Exception:
+            return True
+        if not kinds:
+            return True
+        return str(ent.get("kind") or "") in kinds
+
+    def _quoted_entry(self, sid: str, reply):
+        led = self._ledger
+        if led is None:
+            return None
+        mid = str(getattr(reply, "message_id", "") or "")
+        adapter_prefix = str(sid or "").split(":", 1)[0]
+        ent = led.lookup(sid, mid, adapter_prefix=adapter_prefix) if mid else None
+        if ent is not None:
+            return ent
+        rc = getattr(reply, "chain", None)
+        if not rc:
+            return None
+        bvid = ""
+        name = ""
+        try:
+            for ele in rc:
+                if type(ele).__name__ not in ("Video", "Record"):
+                    continue
+                for key in ("name", "file"):
+                    v = getattr(ele, key, None)
+                    if not isinstance(v, str) or not v or len(v) > 512:
+                        continue
+                    if v.startswith("data:") or v.startswith("base64://"):
+                        continue
+                    m = BVID_RE.search(v)
+                    if m and not bvid:
+                        bvid = m.group(0)
+                    if key == "name" and not name:
+                        name = v
+        except Exception:
+            pass
+        if bvid or name:
+            return led.lookup(sid, "", adapter_prefix=adapter_prefix, bvid=bvid, name=name)
+        return None
+
+    @staticmethod
+    def _quote_note(ent: dict) -> str:
+        title = str(ent.get("title") or "")
+        bvid = str(ent.get("bvid") or "")
+        label = f"《{title}》" if title else ""
+        if bvid:
+            return (f"[系统提示：被引用的视频{label}（{bvid}）"
+                    "是插件此前根据 B站链接自动下载并发送的]")
+        name = str(ent.get("name") or "")
+        return f"[系统提示：被引用的视频{label or name}是插件此前自动发送的本地视频]"
+
+    @on.llm_request(priority=Priority.LOW - 5)
+    async def _inject_quoted_note(self, event: KiraMessageBatchEvent, req: LLMRequest, *_):
+        if not self.enabled:
+            return
+        if self._ledger is None:
+            return
+        sid = getattr(event.session, "sid", None) or ""
+        if not sid:
+            return
+        try:
+            pairs = self._message_prompt_pairs(event, req)
+        except Exception:
+            return
+        for msg, p in pairs:
+            if not isinstance(getattr(p, "content", None), str):
+                continue
+            try:
+                chain = list(getattr(msg, "chain", None) or [])
+            except Exception:
+                continue
+            for ele in chain:
+                if type(ele).__name__ != "Reply":
+                    continue
+                try:
+                    ent = self._quoted_entry(sid, ele)
+                    if ent is None or not self._quoted_kind_ok(ent, ele):
+                        continue
+                    note = self._quote_note(ent)
+                except Exception:
+                    continue
+                if not note:
+                    continue
+                target = p
+                mid = str(getattr(ele, "message_id", "") or "")
+                if mid and f"[Reply ID: {mid}" not in p.content:
+                    for _, pp in pairs:
+                        if isinstance(getattr(pp, "content", None), str) and \
+                                f"[Reply ID: {mid}" in pp.content:
+                            target = pp
+                            break
+                if note in (target.content or ""):
+                    continue
+                target.content = (target.content or "") + "\n" + note
 
     # ── 改写消息里的视频占位（让 bot 拿到可用的路径，而不是"没缓存"） ──
 
@@ -2083,7 +2419,7 @@ class VideoComprehensionPlugin(BasePlugin):
 
           - 已缓存     → [视频已缓存: <相对路径>]
           - 缓存失败   → [视频未缓存: <原因>]
-          - 未预缓存   → [视频 X（未预缓存，可用 analyze_video 分析）]
+          - 还没结果   → [视频 X（可用 analyze_video 分析）]（中性文案，不会过期）
 
         最后一种很关键：即使因为缓存策略没提前下，也要让 bot 知道
         「工具其实能处理」，而不是像以前那样回答"我看不到内容"。
@@ -2117,7 +2453,7 @@ class VideoComprehensionPlugin(BasePlugin):
                 hit = _repl.get(name.lower())
                 if hit:
                     return hit
-                return f"[视频 {name}（未预缓存，可用 analyze_video 分析）]"
+                return f"[视频 {name}（可用 analyze_video 分析）]"
 
             p.content = self._VIDEO_PLACEHOLDER_RE.sub(_sub, p.content)
 
@@ -2168,7 +2504,7 @@ class VideoComprehensionPlugin(BasePlugin):
 
     # ── Prompt ──
 
-    @on.llm_request(priority=Priority.LOW)
+    @on.llm_request(priority=Priority.LOW - 5)
     async def _inject(self, event, req: LLMRequest, *_):
         if not self.enabled: return
         sid = self._sid(event)
@@ -2530,7 +2866,7 @@ class VideoComprehensionPlugin(BasePlugin):
         async with self._bg_gate():
             path = await self._cache_incoming_video(sid, url, name)
             if path:
-                task = self._start_transcript_task(
+                task = await self._start_transcript_task(
                     path, skip_asr=not self._any_group_needs_stt())
                 if task is not None:
                     try:
@@ -2577,17 +2913,17 @@ class VideoComprehensionPlugin(BasePlugin):
             raw = str(video_path)
         return hashlib.md5(raw.encode()).hexdigest()[:16]
 
-    def _load_video_transcript(self, video_path: str, key: str):
+    async def _load_video_transcript(self, video_path: str, key: str):
         """优先纳秒键；兼容旧秒级缓存，命中后迁移而非重跑 ASR。"""
-        data = self._load_transcript(key)
+        data = await self._load_transcript(key)
         if data:
             return data
         legacy = self._legacy_transcript_key(video_path)
         if legacy == key:
             return None
-        data = self._load_transcript(legacy)
+        data = await self._load_transcript(legacy)
         if data:
-            self._save_transcript(key, data)
+            await self._save_transcript(key, data)
         return data
 
     def _transcript_path(self, key: str) -> str:
@@ -2595,20 +2931,45 @@ class VideoComprehensionPlugin(BasePlugin):
         os.makedirs(d, exist_ok=True)
         return os.path.join(d, f"{key}.json")
 
-    def _load_transcript(self, key: str):
+    @staticmethod
+    def _read_json_file(path: str):
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    @staticmethod
+    def _write_json_file(path: str, data: dict) -> None:
+        """原子写（唯一临时文件 + os.replace）：并发读不会读到半截 JSON。"""
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        tmp = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    async def _load_transcript(self, key: str):
+        """读转写缓存（磁盘 I/O 放线程，不阻塞事件循环）。"""
         try:
             p = self._transcript_path(key)
             if os.path.isfile(p):
-                with open(p, "r", encoding="utf-8") as f:
-                    return json.load(f)
+                return await asyncio.to_thread(self._read_json_file, p)
         except Exception:
             pass
         return None
 
-    def _save_transcript(self, key: str, data: dict):
+    async def _save_transcript(self, key: str, data: dict):
+        """写转写缓存（磁盘 I/O 放线程，不阻塞事件循环）。"""
         try:
-            with open(self._transcript_path(key), "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False)
+            await asyncio.to_thread(self._write_json_file, self._transcript_path(key), data)
         except Exception as e:
             logger.debug("[VC] 转写缓存写入失败: %s", e)
 
@@ -2742,6 +3103,7 @@ class VideoComprehensionPlugin(BasePlugin):
             for t in tasks:
                 if not t.done():
                     t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             raise
         except Exception as ex:
             for t in tasks:                        # 一块失败 → 取消其余，避免残留写入
@@ -2768,9 +3130,9 @@ class VideoComprehensionPlugin(BasePlugin):
             return {}
         key = cache_key or self._transcript_key_for(video_path, bvid, cid)
         if bvid and cid:
-            cached = self._load_transcript(key)
+            cached = await self._load_transcript(key)
         else:
-            cached = self._load_video_transcript(video_path, key)
+            cached = await self._load_video_transcript(video_path, key)
         if cached:
             return cached
         t0 = time.time()
@@ -2790,7 +3152,7 @@ class VideoComprehensionPlugin(BasePlugin):
                             "total": round(float(segs[-1].get("end") or 0), 3),
                             "native_axis": True, "asr_source": "bilibili_subtitle",
                             "elapsed": round(time.time() - t0, 2)}
-                    self._save_transcript(key, data)
+                    await self._save_transcript(key, data)
                     logger.info("[VC] 用上 B 站官方字幕：%d 条（%s，用时 %.1fs）",
                                 len(segs), lan_doc or "?", time.time() - t0)
                     return data
@@ -2855,7 +3217,7 @@ class VideoComprehensionPlugin(BasePlugin):
                 "asr_source": source,
                 "elapsed": round(time.time() - t0, 2),
             }
-            self._save_transcript(key, data)
+            await self._save_transcript(key, data)
             logger.info("[VC] 语音转写完成：%.1fs，%d 段%s（用时 %.1fs）",
                         total, len(segs), "，原生时间轴" if native else "，本地切块补轴",
                         time.time() - t0)
@@ -2870,8 +3232,8 @@ class VideoComprehensionPlugin(BasePlugin):
             await asyncio.to_thread(shutil.rmtree, work, ignore_errors=True)
         return {}
 
-    def _start_transcript_task(self, video_path: str, bvid: str = "", cid: int = 0,
-                               skip_asr: bool = False, try_subtitle: bool = True) -> Optional[asyncio.Task]:
+    async def _start_transcript_task(self, video_path: str, bvid: str = "", cid: int = 0,
+                                     skip_asr: bool = False, try_subtitle: bool = True) -> Optional[asyncio.Task]:
         """返回新建或进行中的转写任务；无需转写/已有持久缓存时返回 None。"""
         want_sub = bool(try_subtitle and self.bili_use_subtitle and bvid and cid)
         if not self.audio_enabled or (not want_sub and not self._asr_ready()):
@@ -2883,9 +3245,13 @@ class VideoComprehensionPlugin(BasePlugin):
         key = self._transcript_key_for(video_path, bvid, cid)
         if key in self._asr_tasks and not self._asr_tasks[key].done():
             return self._asr_tasks[key]
-        if (self._load_transcript(key) if (bvid and cid)
-                else self._load_video_transcript(video_path, key)):
+        cached = (await self._load_transcript(key) if (bvid and cid)
+                  else await self._load_video_transcript(video_path, key))
+        if cached:
             return None
+        # 读缓存是 await（线程池）期间可能有另一个调用也进来了：创建前再查一次，避免重复转写
+        if key in self._asr_tasks and not self._asr_tasks[key].done():
+            return self._asr_tasks[key]
         task = asyncio.create_task(self._build_transcript(
             video_path, bvid=bvid, cid=cid, skip_asr=skip_asr,
             cache_key=key, try_subtitle=try_subtitle))
@@ -2907,13 +3273,13 @@ class VideoComprehensionPlugin(BasePlugin):
         if not video_path or not os.path.isfile(video_path):
             return {}
         key = self._transcript_key_for(video_path, bvid, cid)
-        cached = (self._load_transcript(key) if (bvid and cid)
-                  else self._load_video_transcript(video_path, key))
+        cached = (await self._load_transcript(key) if (bvid and cid)
+                  else await self._load_video_transcript(video_path, key))
         if cached:
             return cached
         task = self._asr_tasks.get(key)
         if task is None or task.done():
-            self._start_transcript_task(video_path, bvid=bvid, cid=cid, skip_asr=skip_asr)
+            await self._start_transcript_task(video_path, bvid=bvid, cid=cid, skip_asr=skip_asr)
             task = self._asr_tasks.get(key)
         if task is None:
             return {}
@@ -2965,7 +3331,7 @@ class VideoComprehensionPlugin(BasePlugin):
         if not self.audio_enabled or (not want_sub and not self._asr_ready()):
             return {}
         key = self._bili_transcript_key(bvid, cid)
-        cached = self._load_transcript(key)
+        cached = await self._load_transcript(key)
         if cached:
             return cached
         task = self._asr_tasks.get(key)
@@ -2985,10 +3351,10 @@ class VideoComprehensionPlugin(BasePlugin):
         except Exception as e:
             logger.info("[VC] B站音频流下载失败（不影响分析）: %s", e)
             return {}
-        task = self._start_transcript_task(audio, bvid=bvid, cid=cid, skip_asr=skip_asr,
-                                           try_subtitle=False)
+        task = await self._start_transcript_task(audio, bvid=bvid, cid=cid, skip_asr=skip_asr,
+                                                 try_subtitle=False)
         if task is None:
-            return self._load_transcript(key) or {}
+            return await self._load_transcript(key) or {}
         return await self._await_transcript_task(task, self.audio_wait_sec)
 
     async def _transcript_for_session(self, sess, skip_asr: bool = False) -> dict:
@@ -3002,6 +3368,9 @@ class VideoComprehensionPlugin(BasePlugin):
     @on.im_message(priority=Priority.HIGH)
     async def _detect(self, event: KiraMessageEvent, *_):
         if not self.enabled or not self._ok(event):
+            return
+        # 插件自己的 notice 不触发缓存/检测
+        if getattr(getattr(event, "message", None), "is_notice", False):
             return
         # 防御：bot 自己发的视频（如 send_video 发出去的）不必再当"收到的视频"
         # 缓存/转写一遍 —— 省流量、省 ASR 费用
@@ -3068,7 +3437,7 @@ class VideoComprehensionPlugin(BasePlugin):
                     """取一条消息里的全部视频 (url, name)。"""
                     if not mid:
                         return []
-                    rm = await cl.send_action("get_msg", {"id": mid}, timeout=15)
+                    rm = await cl.send_action("get_msg", {"id": mid}, timeout=3)
                     found = []
                     if isinstance(rm, dict):
                         for s in (rm.get("message") or []):
@@ -3178,6 +3547,127 @@ class VideoComprehensionPlugin(BasePlugin):
 
     # ────────────── 工具2：send_video ──────────────
 
+    async def _resolve_local_media(self, lp: str):
+        """校验本地媒体路径。
+
+        - 相对路径：必须在 data/ 内（防 `../` 逃逸）；
+        - 绝对路径：必须是 ffprobe 能识别的有效音视频（duration>0），
+          防止把任意文件当视频发送 / 上传给模型。
+        """
+        lp = (lp or "").strip()
+        if not lp:
+            return None, "缺少本地路径"
+        base = Path(get_data_path()).resolve()
+        if os.path.isabs(lp):
+            real = os.path.realpath(lp)
+            if not os.path.isfile(real):
+                return None, f"找不到文件: {lp}"
+            try:
+                info = await get_video_info_async(real)
+                dur = float((info or {}).get("duration") or 0)
+            except Exception:
+                dur = 0.0
+            if dur <= 0:
+                return None, f"不是有效的音视频文件: {lp}"
+            return real, ""
+        resolved = os.path.realpath(os.path.join(str(base), lp))
+        if not (resolved == str(base) or resolved.startswith(str(base) + os.sep)):
+            return None, "相对路径不能越出 data/ 目录"
+        if not os.path.isfile(resolved):
+            return None, f"找不到文件: {lp}（相对路径以 data/ 为基准）"
+        return resolved, ""
+
+    @staticmethod
+    def _extract_resp_mid(resp) -> str:
+        """从 OneBot send_action 响应里取 message_id（兼容 data.message_id / message_id）。"""
+        try:
+            if isinstance(resp, dict):
+                data = resp.get("data")
+                if isinstance(data, dict) and data.get("message_id") is not None:
+                    return str(data["message_id"])
+                if resp.get("message_id") is not None:
+                    return str(resp["message_id"])
+        except Exception:
+            pass
+        return ""
+
+    @staticmethod
+    def _qqo_display_id(platform_id: str) -> str:
+        """QQ 官方适配器的显示 ID（与框架 Reply.message_id 同算法）。"""
+        try:
+            import hashlib
+            return "qqo-" + hashlib.sha256(str(platform_id).encode("utf-8")).hexdigest()[:10]
+        except Exception:
+            return ""
+
+    def _record_video_sent(self, sid: str, mids, *, title: str, bvid: str,
+                           name: str, trigger: str = "tool", source: str = ""):
+        """记录已发送视频台账（多个候选 mid 都记，引用时任一命中即可）。"""
+        led = self._ledger
+        if led is None:
+            return
+        seen = set()
+        for mid in (mids if isinstance(mids, (list, tuple, set)) else [mids]):
+            mid = str(mid or "").strip()
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            try:
+                led.record(sid, mid, kind="video", title=title, bvid=bvid,
+                           name=name, trigger=trigger, source=source or bvid)
+            except Exception:
+                logger.exception("[VC] 记录已发送视频台账失败（忽略）")
+        # 平台没返回 message_id：退回按文件名兜底记录（引用内容带文件名/ BV 时仍可命中）
+        if not seen and name:
+            try:
+                led.record(sid, "", kind="video", title=title, bvid=bvid,
+                           name=name, trigger=trigger, source=source or bvid)
+                seen.add("name")
+            except Exception:
+                logger.exception("[VC] 记录已发送视频台账失败（忽略）")
+        if seen:
+            self._schedule_ledger_save()
+
+    def _record_qq_outgoing_bg(self, sid: str, out_path: str, title: str, bvid: str,
+                               platform_message_id: str = ""):
+        """QQ 直发成功后，后台补 message_history 归档（不 await、不影响发送速度/WS）。"""
+        mh = getattr(self.ctx, "message_history", None)
+        if mh is None:
+            return
+
+        async def _run():
+            try:
+                ad_name = str(sid).split(":", 1)[0]
+                ad = None
+                try:
+                    ad = self.ctx.adapter_mgr.get_adapter(ad_name)
+                except Exception:
+                    ad = None
+                platform = str(getattr(getattr(ad, "info", None), "platform", "") or "")
+                cfg = getattr(getattr(ad, "info", None), "config", None) or {}
+                self_id = str((cfg.get("self_id") or cfg.get("bot_pid") or "")
+                              if isinstance(cfg, dict) else "")
+                if not self_id:
+                    self_id = str(getattr(getattr(ad, "bot", None), "self_id", "") or "")
+                if not self_id:
+                    self_id = str(getattr(ad, "self_id", "") or "")
+                name = f"{bvid or 'local'}.mp4"
+                sender_name = (getattr(getattr(ad, "bot", None), "self_nickname", None)
+                               or getattr(getattr(ad, "info", None), "name", None))
+                rec_id = await mh.record_outgoing(
+                    sid, MessageChain([Video(out_path, name=name)]),
+                    platform=platform, self_id=self_id, sender_name=sender_name)
+                try:
+                    await mh.finish_outgoing(rec_id, status="sent",
+                                             platform_message_id=(platform_message_id or None))
+                except Exception:
+                    pass
+            except Exception as e:
+                logger.debug("[VC] 后台补发消息归档失败（忽略）: %s", e)
+
+        self._spawn(_run(), name="vc_qq_archive")
+
+
     @register.tool(
         name="send_video",
         description="下载B站视频并发送到当前聊天平台（可压缩），也支持本地视频路径发送。用户要求下载/发B站视频时调用。传关键词返回候选列表。",
@@ -3186,7 +3676,7 @@ class VideoComprehensionPlugin(BasePlugin):
             "properties": {
                 "target": {"type": "string", "description": "B站链接/BV号/搜索关键词"},
                 "bvid": {"type": "string", "description": "已知BV号（优先）"},
-                "local_path": {"type": "string", "description": "本地视频路径（绝对路径或相对 data/ 目录的相对路径）"},
+                "local_path": {"type": "string", "description": "本地视频路径（相对 data/ 目录，或有效视频文件的绝对路径）"},
                 "quality": {"type": "string", "description": "质量: low|medium|original", "default": ""},
             },
         },
@@ -3218,14 +3708,10 @@ class VideoComprehensionPlugin(BasePlugin):
                 return (f"✅ 该视频刚刚已自动发送过（《{_hit[1]}》，"
                         f"{_age} 秒前），无需重发。")
         if local_path:
-            # 本地文件（绝对路径直用，相对路径基于 get_data_path() 解析）
-            lp = local_path.strip()
-            if os.path.isabs(lp) and os.path.isfile(lp): pass
-            else:
-                # 相对路径 → 以 get_data_path() 为基准
-                resolved = os.path.join(get_data_path(), lp)
-                if os.path.isfile(resolved): lp = resolved
-                else: return f"⚠️ 找不到文件: {local_path}（相对路径以 data/ 为基准）"
+            # 本地文件：相对路径必须在 data/ 内；绝对路径必须是有效音视频
+            lp, err = await self._resolve_local_media(local_path)
+            if not lp:
+                return f"⚠️ {err}"
             q = quality or self.send_video_quality
             # 压缩
             os.makedirs(self.other_cache_dir, exist_ok=True)
@@ -3248,17 +3734,25 @@ class VideoComprehensionPlugin(BasePlugin):
                 ad = self.ctx.adapter_mgr.get_adapter(event.adapter.name)
                 platform = str(getattr(getattr(ad, "info", None), "platform", "") or "").strip().lower()
                 if platform == "qq official":
-                    return await self._send_video_official(ad, sid, out_path, "", Path(lp).name, 0, q)
+                    return await self._send_video_official(
+                        ad, sid, out_path, "", Path(lp).name, 0, q, trigger="tool", source=lp)
                 if platform != "qq":
-                    return await self._send_generic_video(ad, sid, out_path, "", Path(lp).name, 0, q)
+                    return await self._send_generic_video(
+                        ad, sid, out_path, "", Path(lp).name, 0, q, trigger="tool", source=lp)
                 cl = ad.get_client()
                 # 同 _send_video_by_bvid：框架默认 10 秒超时对"发视频"远远不够
                 _send_to = 180
+                resp = None
                 if "gm:" in sid:
-                    await cl.send_action("send_group_msg", {"group_id": int(sid.split(":")[-1]), "message": [{"type": "video", "data": {"file": out_path}}]}, timeout=_send_to)
+                    resp = await cl.send_action("send_group_msg", {"group_id": int(sid.split(":")[-1]), "message": [{"type": "video", "data": {"file": out_path}}]}, timeout=_send_to)
                 elif "dm:" in sid:
-                    await cl.send_action("send_private_msg", {"user_id": int(sid.split(":")[-1]), "message": [{"type": "video", "data": {"file": out_path}}]}, timeout=_send_to)
+                    resp = await cl.send_action("send_private_msg", {"user_id": int(sid.split(":")[-1]), "message": [{"type": "video", "data": {"file": out_path}}]}, timeout=_send_to)
                 else: return "无法判断群聊/私聊"
+                _mid = self._extract_resp_mid(resp)
+                self._record_video_sent(
+                    sid, _mid, title=Path(lp).name, bvid="",
+                    name=Path(out_path).name, trigger="tool", source=lp)
+                self._record_qq_outgoing_bg(sid, out_path, Path(lp).name, "", _mid)
             except Exception as e:
                 msg = str(e)
                 if "超时" in msg or "timeout" in msg.lower():
@@ -3289,7 +3783,8 @@ class VideoComprehensionPlugin(BasePlugin):
         return "\n".join(lines)
 
     async def _send_video_by_bvid(self, event, bvid: str, quality: str = "", sid: str = "",
-                                  adapter_name: str = "", info: dict | None = None) -> str:
+                                  adapter_name: str = "", info: dict | None = None,
+                                  trigger: str = "tool", source: str = "") -> str:
         """发送B站视频到当前会话。
 
         - QQ（OneBot）：内置 NapCat 分块上传防断连；
@@ -3341,11 +3836,10 @@ class VideoComprehensionPlugin(BasePlugin):
                     quality=q, parallel_parts=self.bili_download_parallel_parts)
         except Exception as e: return f"⚠️ 下载失败：{e}"
         # 预取转写（字幕/ASR）：让转写与「LLM 读消息 → 决定分析」的回合重叠
-        # （与 QQ 视频的 _cache_then_transcribe 同口径：auto_cache_video 关闭就不预取）
         try:
             if self.auto_cache_video and self.audio_enabled and self._any_group_needs_stt():
-                self._start_transcript_task(path, bvid=bvid,
-                                            cid=int((info or {}).get("cid") or 0))
+                await self._start_transcript_task(path, bvid=bvid,
+                                                  cid=int((info or {}).get("cid") or 0))
         except Exception as e:
             logger.debug("[VC] 预取转写失败（忽略）: %s", e)
         # 下载后是否再压缩：只在 compress_quality 比下载质量更低时才有意义
@@ -3373,18 +3867,18 @@ class VideoComprehensionPlugin(BasePlugin):
             platform = str(getattr(getattr(ad, "info", None), "platform", "") or "").strip().lower()
             # QQ 官方机器人：send_action 那套 OneBot 原始接口不存在，走专用路径
             if platform == "qq official":
-                return await self._send_video_official(ad, send_sid, out_path, bvid, title, d, q)
+                return await self._send_video_official(
+                    ad, send_sid, out_path, bvid, title, d, q, trigger=trigger, source=source)
             # 非 QQ 平台（Telegram / Discord / 微信 / WebChat…）：走框架通用发送链，
             # 只要适配器声明支持 video，就由它自己上传，不依赖任何 QQ 原始接口
             if platform != "qq":
-                return await self._send_generic_video(ad, send_sid, out_path, bvid, title, d, q)
+                return await self._send_generic_video(
+                    ad, send_sid, out_path, bvid, title, d, q, trigger=trigger, source=source)
             cl = ad.get_client()
             is_group = "gm:" in send_sid
             target_id = int(send_sid.split(":")[-1])
 
             # ── NapCat 分块上传（第三方扩展 action，**默认关闭**，配置可开） ──
-            # 直接用本地路径发送是标准做法（AstrBot 等同类软件都这么做），
-            # 对 NapCat / SnowLuma 都能工作。这里只在用户显式开启时才尝试。
             file_ref = out_path  # 兜底/默认：直接发本地路径
             try:
                 file_size = Path(out_path).stat().st_size
@@ -3427,21 +3921,25 @@ class VideoComprehensionPlugin(BasePlugin):
                     logger.info("[VC] stream 上传不可用，降级直接发路径: %s", e)
 
             # 发送视频（file_ref 是 NapCat 引用路径或本地路径）
-            # ⚠️ 必须显式给足超时：框架 send_action 默认只有 10 秒，而协议端
-            #    发视频要走 highway 上传（把整个视频读进内存再传），10 秒常常
-            #    不够 —— 一旦超时，上层的"失败"会让 bot 重发，群里就会出现
-            #    多条相同视频；协议端也可能因此状态混乱（曾导致 ws 断开/退出）。
+            # 显式给足超时：发视频要走 highway 上传（整段读进内存再传），
+            # 框架默认超时常常不够 —— 超时会让上层误判失败并重发。
             _send_to = 180
+            resp = None
             if is_group:
-                await cl.send_action("send_group_msg", {
+                resp = await cl.send_action("send_group_msg", {
                     "group_id": target_id,
                     "message": [{"type": "video", "data": {"file": file_ref, "name": f"{bvid}.mp4"}}],
                 }, timeout=_send_to)
             else:
-                await cl.send_action("send_private_msg", {
+                resp = await cl.send_action("send_private_msg", {
                     "user_id": target_id,
                     "message": [{"type": "video", "data": {"file": file_ref, "name": f"{bvid}.mp4"}}],
                 }, timeout=_send_to)
+            _mid = self._extract_resp_mid(resp)
+            self._record_video_sent(
+                send_sid, _mid, title=title, bvid=bvid,
+                name=f"{bvid}.mp4", trigger=trigger, source=source or bvid)
+            self._record_qq_outgoing_bg(send_sid, out_path, title, bvid, _mid)
         except Exception as e:
             msg = str(e)
             # 超时 ≠ 发送失败：协议端很可能**还在上传**。这时必须明确提示
@@ -3457,18 +3955,11 @@ class VideoComprehensionPlugin(BasePlugin):
 
     @staticmethod
     def _official_ready_for_video(ad) -> bool:
-        """qqbot-fullmsg-bridge 是否已把「Video→File + file_type=2」装到该适配器。
-
-        桥接会在能力对象上挂 `_upload_file`（带 `_kira_bridge_ftype` 标记）并
-        包装 `_send_message`（负责把 Video 换壳成 File）。两者都在才走框架通用
-        发送链，否则走插件自己的直传 —— 避免核心把 Video 渲染成
-        `[Unsupported message element]` 发出去。
-        """
+        """qqbot-fullmsg-bridge 是否已把「Video→File + file_type=2」装到该适配器。"""
         try:
             from core.adapter.capabilities import IMCapability
             cap = ad.get_capability(IMCapability)
         except Exception:
-            # 2.x 没有 capabilities 模块：能力方法直接挂在适配器上
             cap = getattr(ad, "im", None) or ad
         if cap is None:
             return False
@@ -3477,16 +3968,11 @@ class VideoComprehensionPlugin(BasePlugin):
 
     @staticmethod
     async def _adapter_supports_video(ad) -> bool:
-        """适配器是否声明支持发送 video 元素。
-
-        3.x 走能力元数据（`get_message_metadata().supported_elements`）；
-        2.x 没有该接口，回落到 `message_types`。
-        """
+        """适配器是否声明支持发送 video 元素（3.x 能力元数据 / 2.x message_types）。"""
         try:
             from core.adapter.capabilities import IMCapability
             cap = ad.get_capability(IMCapability)
         except Exception:
-            # 2.x 没有 capabilities 模块：能力方法直接挂在适配器 / .im 上
             cap = getattr(ad, "im", None) or ad
         try:
             meta = await cap.get_message_metadata()
@@ -3495,24 +3981,24 @@ class VideoComprehensionPlugin(BasePlugin):
         except Exception:
             pass
         try:
-            els = getattr(ad, "message_types", None) or []
+            els = getattr(ad, "_legacy_message_types", None) or getattr(ad, "message_types", None) or []
             return "video" in {str(e).strip().lower() for e in els}
         except Exception:
             return False
 
     async def _send_generic_video(self, ad, sid: str, out_path: str, bvid: str,
-                                  title: str, duration: int, quality: str) -> str:
-        """非 QQ 平台：走框架通用发送链（Video 元素），由适配器自己上传。
-
-        Telegram / Discord / 微信 / WebChat 等适配器都已支持 Video 元素；
-        不支持的直接明确报错，绝不把 `[Unsupported message element]` 当视频发出去。
-        """
+                                  title: str, duration: int, quality: str,
+                                  trigger: str = "tool", source: str = "") -> str:
+        """非 QQ 平台：走框架通用发送链（Video 元素），由适配器自己上传。"""
         if not await self._adapter_supports_video(ad):
             return "⚠️ 当前平台不支持发送视频"
         try:
             name = f"{bvid or Path(out_path).stem}.mp4"
             res = await self.ctx.send_message_chain(sid, MessageChain([Video(out_path, name=name)]))
             if res is not None and getattr(res, "ok", True):
+                self._record_video_sent(
+                    sid, getattr(res, "message_id", None), title=title, bvid=bvid,
+                    name=name, trigger=trigger, source=source or bvid)
                 return self._sent_ok_text(title, bvid, duration, quality, out_path)
             return f"⚠️ 发送失败：{getattr(res, 'err', '') or '未知错误'}"
         except Exception as e:
@@ -3527,15 +4013,9 @@ class VideoComprehensionPlugin(BasePlugin):
         return f"✅ 已发送本地视频：{name}"
 
     async def _send_video_official(self, ad, sid: str, out_path: str, bvid: str,
-                                   title: str, duration: int, quality: str) -> str:
-        """QQ 官方机器人发视频（file_type=2，原生可播放）。
-
-        两条路：
-          ① 装了 qqbot-fullmsg-bridge 且已挂到该适配器 → 走框架通用发送链，
-             由桥接把 Video 换壳成 File 并修正 file_type=2（含引用/主动兜底）；
-          ② 否则插件自己按官方 OpenAPI 直传（同样 file_type=2），不依赖桥接。
-        官方软上限 30MB：超了先压 720p，仍超就明确拒绝（不会静默发成文件卡片）。
-        """
+                                   title: str, duration: int, quality: str,
+                                   trigger: str = "tool", source: str = "") -> str:
+        """QQ 官方机器人发视频（file_type=2，原生可播放）。"""
         limit = 30 * 1024 * 1024
         try:
             size = os.path.getsize(out_path)
@@ -3558,15 +4038,20 @@ class VideoComprehensionPlugin(BasePlugin):
                 res = await self.ctx.send_message_chain(
                     sid, MessageChain([Video(out_path, name=f"{bvid or 'video'}.mp4")]))
                 if res is not None and getattr(res, "ok", False):
+                    self._record_video_sent(
+                        sid, getattr(res, "message_id", None), title=title, bvid=bvid,
+                        name=f"{bvid or 'video'}.mp4", trigger=trigger, source=source or bvid)
                     return self._sent_ok_text(title, bvid, duration, quality, out_path)
                 logger.warning("[VC] 官方发送（桥接）未成功: %s",
                                getattr(res, "err", "") if res is not None else "no result")
             except Exception as e:
                 logger.warning("[VC] 官方发送（桥接）异常: %s", e)
-        return await self._official_upload_and_send(ad, sid, out_path, bvid, title, duration, quality)
+        return await self._official_upload_and_send(
+            ad, sid, out_path, bvid, title, duration, quality, trigger=trigger, source=source)
 
     async def _official_upload_and_send(self, ad, sid: str, out_path: str, bvid: str,
-                                        title: str, duration: int, quality: str) -> str:
+                                        title: str, duration: int, quality: str,
+                                        trigger: str = "tool", source: str = "") -> str:
         """不依赖桥接的官方直传：POST /v2/(groups|users)/…/files (file_type=2) → msg_type=7。"""
         client = ad.get_client() if hasattr(ad, "get_client") else None
         if client is None:
@@ -3605,7 +4090,6 @@ class VideoComprehensionPlugin(BasePlugin):
             from core.adapter.capabilities import IMCapability
             cap = ad.get_capability(IMCapability)
         except Exception:
-            # 2.x：`_group_reply_ids` 直接挂在适配器实例上
             cap = getattr(ad, "im", None) or ad
         reply_id, seq = "", 1
         try:
@@ -3625,7 +4109,7 @@ class VideoComprehensionPlugin(BasePlugin):
             kwargs["msg_seq"] = seq
         try:
             send = client.api.post_group_message if is_group else client.api.post_c2c_message
-            await send(**kwargs)
+            sent = await send(**kwargs)
         except Exception as e:
             return f"⚠️ 官方视频发送失败：{e}"
         if reply_id:
@@ -3633,6 +4117,22 @@ class VideoComprehensionPlugin(BasePlugin):
                 cap._reply_msg_seqs[(is_group, target, reply_id)] = seq
             except Exception:
                 pass
+        # 记录台账：QQ 官方返回平台 id，引用时 Reply.message_id 用 qqo- 显示 ID
+        raw_id = ""
+        try:
+            raw_id = str(getattr(sent, "id", None) or (sent.get("id") if isinstance(sent, dict) else "") or "")
+        except Exception:
+            raw_id = ""
+        mids = [raw_id] if raw_id else []
+        if raw_id:
+            disp = self._qqo_display_id(raw_id)
+            if disp:
+                mids.append(disp)
+        self._record_video_sent(sid, mids, title=title, bvid=bvid,
+                                name=Path(out_path).name, trigger=trigger,
+                                source=source or bvid)
+        # 官方直传同样不走 send_message_chain：后台补一条消息归档（不阻塞发送）
+        self._record_qq_outgoing_bg(sid, out_path, title, bvid, raw_id)
         return self._sent_ok_text(title, bvid, duration, quality, out_path)
 
     # ────────────── 工具3：analyze_video（分析开关控制） ──────────────
@@ -3663,7 +4163,7 @@ class VideoComprehensionPlugin(BasePlugin):
                 "question": {"type": "string", "description": "留空=完整分析"},
                 "bvid": {"type": "string", "description": "B站BV号"},
                 "deep_analysis": {"type": "boolean", "description": "深度视觉分析", "default": False},
-                "local_path": {"type": "string", "description": "本地视频路径"},
+                "local_path": {"type": "string", "description": "本地音视频路径（相对 data/ 或有效音视频文件的绝对路径）"},
                 "session_id": {"type": "string", "description": "追问用session_id"},
                 "need_frames": {"type": "boolean", "description": "追问时是否【额外补充】画面帧（默认 false：首轮的媒体已经在会话历史里，不额外抽帧）；可配合 start_sec/end_sec 只抽某一段", "default": False},
                 "model": {"type": "string", "description": "指定用哪个模型组（填别名/模型名/组号，如 \"Agnes\"）；不填则按优先级自动选"},
@@ -3750,12 +4250,10 @@ class VideoComprehensionPlugin(BasePlugin):
                         "要分析本地文件请用 local_path 参数。")
             source_type = "bilibili"; source_url = f"https://www.bilibili.com/video/{bvid}"
         elif local_path:
-            lp = local_path.strip()
-            if os.path.isabs(lp) and os.path.isfile(lp): source_url = lp
-            else:
-                resolved = os.path.join(get_data_path(), lp)
-                if os.path.isfile(resolved): source_url = resolved
-                else: return f"⚠️ 找不到文件: {local_path}（相对路径以 data/ 为基准）"
+            _lp, _err = await self._resolve_local_media(local_path)
+            if not _lp:
+                return f"⚠️ {_err}"
+            source_url = _lp
             source_type = "local"
             audio_mode = bool(self._AUDIO_EXT_RE.search(source_url))
         else:
@@ -4379,7 +4877,6 @@ class VideoComprehensionPlugin(BasePlugin):
             duration_hint = float(bili_info.get("duration") or 0) or self.max_duration
         elif stype == "local" and os.path.isfile(surl):
             try:
-                from video_processor import get_video_info_async
                 duration_hint = float((await get_video_info_async(surl)).get("duration") or 0) \
                     or self.max_duration
             except Exception:
@@ -4489,6 +4986,7 @@ class VideoComprehensionPlugin(BasePlugin):
                 await tr_task
             except (asyncio.CancelledError, Exception):
                 pass
+            await asyncio.to_thread(shutil.rmtree, work, True)
             raise
         tr = await tr_task
 
@@ -4511,10 +5009,27 @@ class VideoComprehensionPlugin(BasePlugin):
         # M5：指定时间段分析时，只带该段字幕
         if real_segs:
             tdoc = self._clip_transcript(tr, real_segs)
-        analysis, label, downgrade_note, host_url = await self._analyze_result(
-            profile, result, real_segs, question, work, transcript_doc=tdoc,
-            bili_bvid=bvid if is_bili else "",
-            bili_cid=_cid())
+        try:
+            analysis, label, downgrade_note, host_url = await self._analyze_result(
+                profile, result, real_segs, question, work, transcript_doc=tdoc,
+                bili_bvid=bvid if is_bili else "",
+                bili_cid=_cid())
+        except BaseException:
+            await asyncio.to_thread(shutil.rmtree, work, True)
+            raise
+        # 把压缩视频移出 work 后清理 work（帧/中间产物不再需要；追问用 compressed_path）
+        try:
+            cp = sess.compressed_path
+            if cp and os.path.isfile(cp) and os.path.abspath(cp).startswith(os.path.abspath(work) + os.sep):
+                ext = os.path.splitext(cp)[1] or ".mp4"
+                dst = os.path.join(os.path.dirname(work), f"v_{sess.session_id}{ext}")
+                os.replace(cp, dst)
+                if sess.transcript_ref == cp:
+                    sess.transcript_ref = dst
+                sess.compressed_path = dst
+            await asyncio.to_thread(shutil.rmtree, work, True)
+        except Exception:
+            pass
         sess.analysis = analysis; sess.analysis_model = label; sess.analysis_mode = profile.mode
         sess.first_question = (question or "").strip() or "请完整分析这段视频"
         sess.history = []           # 新一轮首轮分析 = 新的对话（旧的追问轮次不再进 messages）
@@ -4900,24 +5415,27 @@ class VideoComprehensionPlugin(BasePlugin):
                 cell_width=self.cell_width, cell_ratio=self.cell_ratio,
                 segments=[[s, e] for s, e in real], skip_compress=True,
                 scene_detect=self.scene_detect)
-        if result["status"] != "ok":
-            raise VideoAnalysisError(f"处理失败：{result.get('error', result['status'])}")
+        try:
+            if result["status"] != "ok":
+                raise VideoAnalysisError(f"处理失败：{result.get('error', result['status'])}")
 
-        # 转写：优先复用首次分析的转写（bvid+cid / transcript_ref），避免因文件不同重跑 ASR
-        tr = await self._transcript_for_session(sess, skip_asr=profile.native_audio)
-        analysis, label, note, host_url = await self._analyze_result(
-            profile, result, real, question, work,
-            transcript_doc=self._clip_transcript(tr, real))
-        sess.add_turn(question or "(时间段分析)", analysis)
-        if host_url:
-            sess.host_url = host_url
-        range_line = self._range_line(real, sess.duration)
-        link_line = self._link_line(host_url)
-        return (f"🎬 时间段分析完成\n📌 session_id={sess.session_id}\n━━━\n"
-                f"{range_line}"
-                f"🖼 {result['total_frames']}帧/{result['grid_count']}张\n"
-                f"🤖 {label}\n{link_line}━━━\n{analysis}{note}\n━━━\n"
-                f"💡 继续追问用 session_id=\"{sess.session_id}\"")
+            # 转写：优先复用首次分析的转写（bvid+cid / transcript_ref），避免因文件不同重跑 ASR
+            tr = await self._transcript_for_session(sess, skip_asr=profile.native_audio)
+            analysis, label, note, host_url = await self._analyze_result(
+                profile, result, real, question, work,
+                transcript_doc=self._clip_transcript(tr, real))
+            sess.add_turn(question or "(时间段分析)", analysis)
+            if host_url:
+                sess.host_url = host_url
+            range_line = self._range_line(real, sess.duration)
+            link_line = self._link_line(host_url)
+            return (f"🎬 时间段分析完成\n📌 session_id={sess.session_id}\n━━━\n"
+                    f"{range_line}"
+                    f"🖼 {result['total_frames']}帧/{result['grid_count']}张\n"
+                    f"🤖 {label}\n{link_line}━━━\n{analysis}{note}\n━━━\n"
+                    f"💡 继续追问用 session_id=\"{sess.session_id}\"")
+        finally:
+            await asyncio.to_thread(shutil.rmtree, work, True)
 
     async def _ensure_session_grids(self, sess) -> bool:
         """native 懒抽帧的会话：追问需要画面时按需补算拼图（一次，之后复用）。"""
@@ -4964,6 +5482,8 @@ class VideoComprehensionPlugin(BasePlugin):
         except Exception as e:
             logger.info("[VC] 追问补算拼图失败: %s", e)
             return False
+        finally:
+            await asyncio.to_thread(shutil.rmtree, work, True)
 
     # ── 会话级追问（多轮的 messages：首轮媒体原样重放 + 历史问答） ──
 
@@ -5208,13 +5728,6 @@ class VideoComprehensionPlugin(BasePlugin):
         sess.add_turn(question, ans)
         return (f"🤖 {profile.name} (audio) | session={sess.session_id}\n"
                 f"━━━\n{ans}")
-
-    def reload_cfg(self, cfg: dict):
-        """热重载配置：只重读配置项，保留会话、缓存任务与已探测状态"""
-        try:
-            self._load_cfg(cfg)
-        except Exception as e:
-            logger.error("[VC] 配置热重载失败: %s", e)
 
 
 def _ts(s: float) -> str:

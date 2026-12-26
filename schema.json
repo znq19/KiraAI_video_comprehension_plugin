@@ -9,6 +9,12 @@
         "name": "启用插件",
         "default": true
       },
+      "auto_install_ffmpeg": {
+        "type": "switch",
+        "name": "允许自动安装 ffmpeg",
+        "default": true,
+        "hint": "缺失 ffmpeg 时自动用系统包管理器安装或下载静态版本（后台进行，不阻塞启动）。关闭后只用系统 PATH 里已有的 ffmpeg/ffprobe"
+      },
       "video_analysis_enabled": {
         "type": "switch",
         "name": "启用视频分析功能",
@@ -918,8 +924,8 @@
       "notice_coalesce_sec": {
         "type": "float",
         "name": "完成通知合并窗口(秒)",
-        "default": 2.0,
-        "hint": "多个分析任务几乎同时完成时，把它们的结果合并成一条通知，避免连开多轮对话刷屏"
+        "default": 0.0,
+        "hint": "0 = 立即发布（推荐：由框架自带的消息防抖合并，1.5s 内完成的多个通知仍会合成一条）；>0 = 插件侧再额外等待这么多秒才发（会增加通知延迟）"
       },
       "task_keep_minutes": {
         "type": "integer",

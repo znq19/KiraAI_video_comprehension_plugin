@@ -135,3 +135,29 @@ if bad:
         print(f"  ✗ L{ln}: self.{a}")
 else:
     print("  ✓ 无")
+
+# 6. 工具装饰器必须挂在对应的实现函数上（防止插代码把装饰器错挂到别的函数）
+print("\n=== @register.tool 名称 ↔ 实现函数 ===")
+EXPECT = {"search_bili_video": "_tool_search",
+          "send_video": "_tool_send_video",
+          "analyze_video": "_tool_analyze"}
+bad_tools = []
+for n in cls.body:
+    if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        continue
+    for d in n.decorator_list:
+        if not (isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute)
+                and d.func.attr == "tool"):
+            continue
+        tname = ""
+        for kw in d.keywords:
+            if kw.arg == "name" and isinstance(kw.value, ast.Constant):
+                tname = str(kw.value.value)
+        exp = EXPECT.get(tname)
+        if exp and n.name != exp:
+            bad_tools.append(f"{tname} → {n.name}（应为 {exp}）")
+if bad_tools:
+    for b in bad_tools:
+        print(f"  ✗ {b}")
+else:
+    print("  ✓ 无")

@@ -25,7 +25,10 @@ from io import BytesIO
 
 import httpx
 
-from process_utils import run_subprocess
+try:
+    from .process_utils import run_subprocess
+except ImportError:
+    from process_utils import run_subprocess
 
 # 下载视频时带的 UA（部分 CDN 会对默认 UA 返回 403）
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "

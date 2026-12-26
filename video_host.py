@@ -15,6 +15,7 @@ v1.20.0：x0.at 实测直连/代理全部失败（ConnectTimeout / RemoteProtoco
 """
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from pathlib import Path
@@ -134,11 +135,11 @@ async def upload_file(path: str, host: str = DEFAULT_HOST, *,
     headers = {"User-Agent": UA}
 
     async def _post(use_env_proxy: bool):
-        with open(p, "rb") as fh:
-            files = {field: (p.name, fh, guess_mime(str(p)))}
-            async with httpx.AsyncClient(headers=headers, timeout=tmo, follow_redirects=True,
-                                         trust_env=use_env_proxy) as c:
-                return await c.post(url, data=form, files=files)
+        raw = await asyncio.to_thread(p.read_bytes)   # 读盘放线程，避免大视频阻塞事件循环
+        files = {field: (p.name, raw, guess_mime(str(p)))}
+        async with httpx.AsyncClient(headers=headers, timeout=tmo, follow_redirects=True,
+                                     trust_env=use_env_proxy) as c:
+            return await c.post(url, data=form, files=files)
 
     last_err = None
     # 先按配置直连/走代理；失败再换另一种方式试一次
