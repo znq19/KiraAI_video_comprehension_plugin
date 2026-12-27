@@ -1,5 +1,5 @@
 """最后一轮：通告与消息的交互、以及 _notice_buffer 是否会永久滞留"""
-import asyncio, os, sys, tempfile, time
+import asyncio, sys, tempfile
 import os as _os
 sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
 sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
@@ -25,7 +25,7 @@ async def t1_buffer_never_stuck():
         async def r(task):
             return "R"
 
-        ts = [inst._submit_task("q", "first", f"t{i}", "", r, dup_key=f"k{i}")
+        [inst._submit_task("q", "first", f"t{i}", "", r, dup_key=f"k{i}")
               for i in range(5)]
         await asyncio.sleep(coalesce + 2.0)
         left = len(inst._notice_buffer.get("q") or [])
@@ -71,9 +71,9 @@ async def t3_concurrent_flush_race():
     async def r(task, n):
         return f"结果{n}"
 
-    t1 = inst._submit_task("q", "first", "t1", "", (lambda t: r(t, 1)), dup_key="1")
+    inst._submit_task("q", "first", "t1", "", (lambda t: r(t, 1)), dup_key="1")
     await asyncio.sleep(0.35)          # t1 完成，flush 启动并阻塞在 gate
-    t2 = inst._submit_task("q", "first", "t2", "", (lambda t: r(t, 2)), dup_key="2")
+    inst._submit_task("q", "first", "t2", "", (lambda t: r(t, 2)), dup_key="2")
     await asyncio.sleep(0.3)           # t2 在 flush 窗口内完成
     gate.set()
     await asyncio.sleep(1.5)

@@ -18,6 +18,7 @@ v1.20.0 起长音频的分段并发由 main 的 `_transcribe_chunked` 负责（�
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from pathlib import Path
@@ -192,11 +193,11 @@ async def transcribe(audio_path: str, base_url: str, api_key: str, model: str, *
             continue
 
     async def _post(form: dict, use_env_proxy: bool):
-        with open(p, "rb") as fh:
-            files = {"file": (p.name, fh, mime)}
-            async with httpx.AsyncClient(headers=headers, timeout=tmo,
-                                         follow_redirects=True, trust_env=use_env_proxy) as c:
-                return await c.post(url, data=form, files=files)
+        raw = await asyncio.to_thread(p.read_bytes)   # 读盘放线程，避免大音频阻塞事件循环
+        files = {"file": (p.name, raw, mime)}
+        async with httpx.AsyncClient(headers=headers, timeout=tmo,
+                                     follow_redirects=True, trust_env=use_env_proxy) as c:
+            return await c.post(url, data=form, files=files)
 
     base_form = {"model": model or "whisper-1"}
     if language:

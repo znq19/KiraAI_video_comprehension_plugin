@@ -143,6 +143,11 @@ async def main():
     # 上面应为「找不到文件」；换一个真实存在的路径来触发排队
     real_file = os.path.join(tmp, "dummy.mp4")
     open(real_file, "wb").write(b"x")
+
+    async def _fake_vinfo(_p):
+        return {"duration": 1.0}
+
+    main_mod.get_video_info_async = _fake_vinfo
     ret4 = await inst._tool_analyze(ev2, local_path=real_file)
     print("  " + ret4.replace("\n", "\n  "))
     sc.check("E2E 超并发时返回排队文案", "已排队" in ret4 and "排到了就立刻开始" in ret4)
@@ -150,8 +155,10 @@ async def main():
     print("\n── ⑥ 找不到文件 ──")
     ret5 = await inst._tool_analyze(ev, local_path="/tmp/no_such_video_xyz.mp4")
     print("  " + ret5)
-    sc.check("E2E 文件不存在时明确报错",
-             "找不到文件" in ret5 and "data/ 为基准" in ret5)
+    sc.check("E2E 文件不存在时明确报错", "找不到文件" in ret5)
+    ret6 = await inst._tool_analyze(ev, local_path="no_such_rel_video.mp4")
+    sc.check("E2E 相对路径不存在提示 data/ 基准",
+             "找不到文件" in ret6 and "data/ 为基准" in ret6)
 
     await asyncio.sleep(1.5)
     sc.shutil.rmtree(tmp, ignore_errors=True)

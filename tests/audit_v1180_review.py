@@ -39,8 +39,8 @@ async def time_and_locks(root):
     second = inst._transcript_key(str(video))
     check("同秒不同 mtime_ns 不复用错误转写", first != second, f"{first} == {second}")
     legacy = inst._legacy_transcript_key(str(video))
-    inst._save_transcript(legacy, {"doc": "OLD-CACHE", "segments": []})
-    migrated = inst._load_video_transcript(str(video), second)
+    await inst._save_transcript(legacy, {"doc": "OLD-CACHE", "segments": []})
+    migrated = await inst._load_video_transcript(str(video), second)
     check("旧秒级转写缓存命中并迁移而非重跑", migrated.get("doc") == "OLD-CACHE"
           and os.path.isfile(inst._transcript_path(second)))
 
@@ -165,6 +165,46 @@ async def hard_timeout(root):
     await inst.terminate()
 
 
+
+
+async def transcript_dedupe(root):
+    """转写缓存读取改为线程异步后：并发启动同一转写键只能建一个任务。"""
+    inst, mm = sc.build_plugin(str(root), {})
+    vid = root / "tr.mp4"
+    vid.write_bytes(b"AA")
+    inst.audio_enabled = True
+    inst.bili_use_subtitle = True
+    calls = {"n": 0}
+
+    async def fake_build(*a, **k):
+        calls["n"] += 1
+        await asyncio.sleep(0.1)
+        return {"doc": "X"}
+
+    inst._build_transcript = fake_build
+    t1, t2 = await asyncio.gather(
+        inst._start_transcript_task(str(vid), bvid="BV1xx411c7mD", cid=1),
+        inst._start_transcript_task(str(vid), bvid="BV1xx411c7mD", cid=1))
+    check("并发启动转写只建一个任务（去重）",
+          t1 is not None and t1 is t2 and calls["n"] == 1,
+          f"t1={t1} t2={t2} calls={calls['n']}")
+    await asyncio.gather(t1, return_exceptions=True)
+
+
+
+
+async def cache_dir_safety(root):
+    """配置里的缓存目录不能越出 data/（防清理误删外部目录）。"""
+    inst, mm = sc.build_plugin(str(root), {})
+    inst._load_cfg({"section_basic": {"enabled": True},
+                    "section_cache": {"bili_cache_dir": "../../etc",
+                                      "other_cache_dir": "/etc/foo"}})
+    base = str(root.resolve())
+    check("缓存目录越界回落 data 内",
+          inst.bili_cache_dir.startswith(base) and inst.other_cache_dir.startswith(base),
+          f"{inst.bili_cache_dir} | {inst.other_cache_dir}")
+
+
 async def main():
     root = Path(tempfile.mkdtemp(prefix="vc_second_review_"))
     try:
@@ -173,6 +213,8 @@ async def main():
         await followup_session(root)
         await clip_cancel(root)
         await hard_timeout(root)
+        await transcript_dedupe(root)
+        await cache_dir_safety(root)
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print("\n" + "=" * 60)

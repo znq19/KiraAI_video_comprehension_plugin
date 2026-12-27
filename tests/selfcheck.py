@@ -175,7 +175,7 @@ def static_checks():
     check("迁移：原子写", "_atomic_write_json" in main_code and "os.replace" in main_code)
     check("迁移：标记在插件数据目录", "get_plugin_data_dir" in main_code)
     check("迁移：只迁未改过的（比对旧默认）",
-          "if cur == old_default:" in main_code)
+          "cur == float(old_default)" in main_code)
     check("迁移：不动框架配置结构（合并写回）",
           "merged[section] = {**merged[section], **values}" in main_code)
     check("迁移：失败只告警不影响加载",
@@ -361,7 +361,8 @@ def build_plugin(tmpdir, cfg=None):
                       ("_notice_buffer", {}), ("_flushing", set()),
                       ("_notice_tasks", set()), ("_notice_retries", {}),
                       ("_background_tasks", set()), ("_migrated_keys", set()),
-                      ("_bg_sem", None), ("_bg_sem_limit", 0)]:
+                      ("_bg_sem", None), ("_bg_sem_limit", 0),
+                      ("_ledger", None), ("_ledger_save_task", None), ("_notice_fail_since", {})]:
         setattr(inst, attr, val)
     inst.ctx = ctx
     inst.plugin_cfg = default_cfg

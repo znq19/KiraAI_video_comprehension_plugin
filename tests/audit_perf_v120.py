@@ -972,8 +972,8 @@ def config_checks():
               bool(inst3._profiles) and getattr(inst3._profiles[0], "max_inline_mb", 0) == 30
               and llm_proxy._inline_limit(inst3._profiles[0]) == 30,
               str(getattr(inst3._profiles[0], "max_inline_mb", None) if inst3._profiles else None))
-        check("manifest 版本 = 1.20.0",
-              json.loads(open(os.path.join(ROOT, "manifest.json"), encoding="utf-8").read())["version"] == "1.20.0")
+        check("manifest 版本 = 1.21.0",
+              json.loads(open(os.path.join(ROOT, "manifest.json"), encoding="utf-8").read())["version"] == "1.21.0")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

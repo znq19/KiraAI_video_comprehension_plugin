@@ -15,7 +15,10 @@ from pathlib import Path
 
 import httpx
 
-from process_utils import run_subprocess
+try:
+    from .process_utils import run_subprocess
+except ImportError:
+    from process_utils import run_subprocess
 
 try:                      # 有 KiraAI 就用它的 logger，没有也不影响独立使用
     from core.plugin import logger

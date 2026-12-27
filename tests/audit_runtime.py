@@ -134,11 +134,12 @@ async def t6_budget_zero_and_negative():
 
 
 async def t7_notice_coalesce_zero_default():
-    print("\n=== 7. 默认 notice_coalesce_sec=2 下是否会漏发 ===")
+    print("\n=== 7. 默认 notice_coalesce_sec=0（立即发，交给框架防抖） ===")
     tmp = tempfile.mkdtemp(prefix="t7_")
     inst, _ = sc.build_plugin(tmp)   # 用默认值
-    issue(inst.notice_coalesce_sec == 2.0, "默认合并窗口=2.0",
+    issue(inst.notice_coalesce_sec == 0.0, "默认合并窗口=0（立即发）",
           str(inst.notice_coalesce_sec))
+    inst, _ = sc.build_plugin(tmp, {"notice_coalesce_sec": 2.0})   # 显式窗口验证合并
     notices = []
     inst.ctx.publish_notice = lambda sid, chain, is_mentioned=True: sc._fake_notice(notices, sid, chain)
 
